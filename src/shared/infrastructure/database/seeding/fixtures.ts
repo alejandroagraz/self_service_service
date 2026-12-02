@@ -63,6 +63,15 @@ const RAW_TENANTS: ReadonlyArray<Omit<SeedTenant, "id">> = [
     adminEmail: "admin@demo-rrhh.test",
     adminPassword: "Admin.Demo2026!",
   },
+  // MD-3 (DEC-57 d): tenant DESECHABLE para los E2E que disparan corridas y para ejercitar `seed --reset`
+  // sin tocar las evidencias de los tenants de demo (`seed-all.sh` solo resetea slugs `e2e-*`).
+  {
+    slug: "e2e-nomina",
+    name: "E2E Nómina, C.A.",
+    taxId: "J-600123450",
+    adminEmail: "admin@e2e-nomina.test",
+    adminPassword: "Admin.E2eNomina2026!",
+  },
 ];
 
 /** Catálogo determinístico de tenants (empresas demo). `id = deterministicUuid("tenant:<slug>")`. */
