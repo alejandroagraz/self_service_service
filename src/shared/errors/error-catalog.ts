@@ -221,6 +221,15 @@ export const ERRORS = define({
     message: "Alguna evidencia adjunta no existe o no le pertenece.",
     statusCode: 422,
   },
+  // MD-6A I-5: la `Idempotency-Key` del alta ya se usó para otra solicitud con distinto contenido
+  // (people `TIMOVT0013`). El sufijo NO coincide con el de people porque `SSVOVT0013` ya
+  // es `OVERTIME_EVIDENCE_INVALID` (código propio del BFF). El portal debe renovar la clave.
+  OVERTIME_IDEMPOTENCY_KEY_REUSED: {
+    code: "SSVOVT0014",
+    message:
+      "La clave de idempotencia ya se usó para otra solicitud con distinto contenido; genere una nueva.",
+    statusCode: 422,
+  },
 
   // ===== DOC — bóveda documental propia y evidencias (Lote 4.5A; autoridad: documents) =====
   // El documento pedido no está entre los del empleado autenticado (ajeno, inexistente, de un kind no

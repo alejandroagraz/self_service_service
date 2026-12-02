@@ -31,6 +31,7 @@ import {
   MyOvertimeBalanceDto,
   MyOvertimeRequestDto,
   MyOvertimeRequestsQueryDto,
+  SubmitOvertimeExceptionHeadersDto,
   SubmitOvertimeExceptionRequestDto,
   SubmittedOvertimeExceptionDto,
   TeamOvertimeExceptionDto,
@@ -62,9 +63,10 @@ export const registerOvertimePortalRoutes = (app: FastifyInstance): void => {
         summary:
           "Solicita horas extra excepcionales (por encima del tope) del empleado autenticado.",
         description:
-          "Solicitud EXCEPTION_OVERRIDE (GAP-044). El empleado se resuelve en el servidor: un employeeId en el cuerpo → 422 SSVCOM0001. startAt/endAt ISO 8601 con zona; justification 10–2000; evidenceDocumentIds opcional (0–5 uuid sin repetir, subidas antes por POST /me/evidence): se verifican contra documents antes de crear la solicitud y alguna que no sea una evidencia confirmada del propio empleado → 422 SSVOVT0013 (errors[{field:evidenceDocumentIds, issue:<id>}]); 422 SSVOVT0007 si la empresa exige evidencia y no se adjunta ninguna. Nace PENDING_SUPERVISOR_VALIDATION, o PENDING_HR_APPROVAL si no hay supervisor directo asignado. 409 SSVOVT0006 si el tramo pisa horas regulares, una jornada abierta u otra solicitud; 422 SSVOVT0008 si la empresa desactivó las excepciones; 422 SSVOVT0011 si el tramo es futuro o supera 24 h; 422 SSVOVT0001 (errors) si people la rechaza por otra regla (p. ej. jornada ajena); 403 SSVCOM0003 si people no reconoce al usuario como dueño de la ficha; people caído → 503 (sin reintento: la escritura no es idempotente).",
+          "Solicitud EXCEPTION_OVERRIDE (GAP-044). El empleado se resuelve en el servidor: un employeeId en el cuerpo → 422 SSVCOM0001. startAt/endAt ISO 8601 con zona; justification 10–2000; evidenceDocumentIds opcional (0–5 uuid sin repetir, subidas antes por POST /me/evidence): se verifican contra documents antes de crear la solicitud y alguna que no sea una evidencia confirmada del propio empleado → 422 SSVOVT0013 (errors[{field:evidenceDocumentIds, issue:<id>}]); 422 SSVOVT0007 si la empresa exige evidencia y no se adjunta ninguna. Nace PENDING_SUPERVISOR_VALIDATION, o PENDING_HR_APPROVAL si no hay supervisor directo asignado. 409 SSVOVT0006 si el tramo pisa horas regulares, una jornada abierta u otra solicitud; 422 SSVOVT0008 si la empresa desactivó las excepciones; 422 SSVOVT0011 si el tramo es futuro o supera 24 h; 422 SSVOVT0001 (errors) si people la rechaza por otra regla (p. ej. jornada ajena); 403 SSVCOM0003 si people no reconoce al usuario como dueño de la ficha. Idempotency-Key opcional (UUID v4 por envío lógico del formulario, la misma en sus reintentos manuales): viaja a people como clientRequestId; misma clave y mismo contenido → 201 con la solicitud ya creada (sin duplicarla ni re-adjuntar evidencias); misma clave con otro contenido → 422 SSVOVT0014; vacía, repetida o no UUID v4 → 422 SSVCOM0001. Con clave, el BFF reintenta ante fallo transitorio de people (máx. 3 intentos de 8 s); sin clave, un solo intento de 8 s. people caído → 503.",
         tags: [TAG],
         permission: PUNCH_PERMISSION,
+        headers: SubmitOvertimeExceptionHeadersDto,
         body: SubmitOvertimeExceptionRequestDto,
         response: {
           description: "Solicitud registrada.",
@@ -81,6 +83,7 @@ export const registerOvertimePortalRoutes = (app: FastifyInstance): void => {
           "OVERTIME_REQUEST_INVALID_SPAN",
           "OVERTIME_EVIDENCE_REQUIRED",
           "OVERTIME_EVIDENCE_INVALID",
+          "OVERTIME_IDEMPOTENCY_KEY_REUSED",
           "SELF_PROFILE_NOT_LINKED",
           "SELF_UPSTREAM_UNAVAILABLE",
         ],

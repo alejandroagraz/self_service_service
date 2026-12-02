@@ -120,7 +120,7 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
 - Mapeo: `TIMOVT0001` → 422 `SSVOVT0001` (propaga `errors`), `TIMOVT0006` → 409 `SSVOVT0006`,
   `TIMOVT0008` → 422 `SSVOVT0008`, `TIMOVT0009` → 409 `SSVOVT0009`, `TIMOVT0010` → 403 `SSVOVT0010`,
   `TIMOVT0011` → 422 `SSVOVT0011`, `TIMCLK0012` → 403 `SSVCOM0003`; caída, código no previsto para la
-  ruta o contrato roto → 503 `SSVSLF0002`. Las dos escrituras NO se reintentan (no son idempotentes).
+  ruta o contrato roto → 503 `SSVSLF0002`. El alta de excepción con `Idempotency-Key` (→ `clientRequestId`, MD-6A I-5) se reintenta ante fallo transitorio (máx. 3 intentos, 8 s por intento); sin clave, un solo intento. La validación del supervisor NO se reintenta (no es idempotente).
 - El alta responde 201; los listados, `meta` paginada `{ page, pageSize, total, totalPages }`.
 - Sin avisos (4.4B3).
 

@@ -92,6 +92,12 @@ export interface SubmitOvertimeExceptionRequest {
   readonly justification: string;
   /** Evidencias ya verificadas contra documents por el BFF (0–5, Lote 4.5A). */
   readonly evidenceDocumentIds: readonly string[];
+  /**
+   * Clave de idempotencia del envío lógico (`Idempotency-Key` del portal, uuid v4; MD-6A I-5). Con
+   * ella la escritura es idempotente en people y el cliente puede reintentar ante fallo transitorio;
+   * sin ella, un solo intento.
+   */
+  readonly clientRequestId?: string;
 }
 
 /** Lo que el BFF expone del alta (contrato §5: sin `supervisorValidation`). */

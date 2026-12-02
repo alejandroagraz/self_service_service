@@ -80,11 +80,19 @@ const upload = (
     payload,
   });
 
-const submit = (payload: Record<string, unknown>, token = TOKEN) =>
+const submit = (
+  payload: Record<string, unknown>,
+  token = TOKEN,
+  extraHeaders: Record<string, string> = {},
+) =>
   h.app.inject({
     method: "POST",
     url: `${API}/me/overtime-exceptions`,
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      ...extraHeaders,
+    },
     payload,
   });
 
@@ -398,6 +406,34 @@ test("lecturas: evidenceDocumentIds en la lista propia y en la bandeja; exceptio
   assert.equal((await get("/team/overtime-exceptions")).statusCode, 503);
   h.upstream.overtime.balance = okData(balanceJson({ exceptionEvidenceRequired: "sí" }));
   assert.equal((await get("/me/overtime-balance")).statusCode, 503);
+});
+
+test("I-5: reintento con clave tras fallo transitorio → verify UNA sola vez y las mismas evidencias viajan en ambos intentos", async () => {
+  const key = randomUUID();
+  const created = h.upstream.overtime.submit;
+  h.upstream.overtime.submit = (_body, attempt) =>
+    attempt === 0
+      ? { status: 502, body: { success: false } }
+      : (created as { status: number; body: unknown });
+  const res = await submit(
+    { ...VALID_EXCEPTION, evidenceDocumentIds: [EVIDENCE_A, EVIDENCE_B] },
+    TOKEN,
+    { "idempotency-key": key },
+  );
+  assert.equal(res.statusCode, 201);
+  const verifies = h.upstream.documentsApiCalls.filter((call) =>
+    call.path.endsWith("/evidence/verify"),
+  );
+  assert.equal(verifies.length, 1, "la verificación de evidencias no se repite en el reintento");
+  assert.equal(h.upstream.documentsApiCalls.length, 1, "ninguna otra llamada a documents");
+  const bodies = h.upstream.overtimeCalls
+    .filter((call) => call.method === "POST")
+    .map((call) => call.body ?? {});
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    assert.equal(body.clientRequestId, key);
+    assert.deepEqual(body.evidenceDocumentIds, [EVIDENCE_A, EVIDENCE_B]);
+  }
 });
 
 // ───────────────────────────── Descargas de evidencia ─────────────────────────────

@@ -24,6 +24,7 @@ import { OvertimeEvidenceParamsDto } from "../../../application/dtos/self-portal
 import type { EvidenceAccessScope } from "../../../application/ports/overtime-client.port";
 import {
   MyOvertimeRequestsQueryDto,
+  SubmitOvertimeExceptionHeadersDto,
   SubmitOvertimeExceptionRequestDto,
   TeamOvertimeExceptionParamsDto,
   TeamOvertimeExceptionsQueryDto,
@@ -40,6 +41,9 @@ import { rejectQueryParams, sendDocumentContent } from "./document-content-reply
 /** `page`/`pageSize` ya validados por el DTO (dígitos en rango) → número, o `undefined`. */
 const toPageNumber = (value: string | undefined): number | undefined =>
   value === undefined ? undefined : Number(value);
+
+/** Cabecera de idempotencia del alta (I-5; Fastify entrega las cabeceras en minúsculas). */
+const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
 
 @singleton()
 export class OvertimePortalController {
@@ -60,11 +64,18 @@ export class OvertimePortalController {
 
   async submitException(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
     const principal = principalOf(request);
+    // Solo la cabecera de idempotencia (repetida → lista → 422, como en la marcación). Ausente → `{}`.
+    const rawKey = request.headers[IDEMPOTENCY_KEY_HEADER];
+    const headers = validateDto(
+      SubmitOvertimeExceptionHeadersDto,
+      rawKey === undefined ? {} : { [IDEMPOTENCY_KEY_HEADER]: rawKey },
+    );
     const dto = validateDto(SubmitOvertimeExceptionRequestDto, request.body ?? {});
     const data = await this.submitMyOvertimeException.execute({
       tenantId: principal.tenantId,
       userId: principal.userId,
       userBearerToken: bearerOf(request),
+      idempotencyKey: headers[IDEMPOTENCY_KEY_HEADER]?.toLowerCase(),
       workSessionId: dto.workSessionId?.toLowerCase(),
       startAt: new Date(dto.startAt),
       endAt: new Date(dto.endAt),

@@ -436,7 +436,15 @@ test("el documento declara el 201 del alta y los códigos SSVOVT de horas extra"
     "SSVOVT0011",
     "SSVOVT0007",
     "SSVOVT0013",
+    "SSVOVT0014",
   ]);
+  // MD-6A I-5: cabecera opcional de idempotencia del alta, como la de la marcación.
+  assert.ok(
+    ((submit.parameters ?? []) as Json[]).some(
+      (p) => p.in === "header" && p.name === "idempotency-key" && p.required !== true,
+    ),
+    "falta la cabecera opcional idempotency-key del alta",
+  );
   const validation = document.paths[`${API}/team/overtime-exceptions/{id}/validation`]
     ?.post as Json;
   assert.deepEqual((codesOf(validation, "403") as Json).enum, ["SSVCOM0003", "SSVOVT0010"]);

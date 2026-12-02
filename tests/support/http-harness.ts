@@ -235,6 +235,14 @@ export interface UpstreamResponse {
   readonly body: unknown;
 }
 
+/** Respuesta del doble con retraso opcional antes de enviarse. */
+export interface DelayedUpstreamResponse extends UpstreamResponse {
+  readonly delayMs?: number;
+}
+
+/** Plazo por intento del alta de excepción en los tests (producción: 8 s). */
+export const TEST_OVERTIME_SUBMIT_TIMEOUT_MS = 1_000;
+
 export interface UpstreamState {
   /** token → principal que devuelve `/sessions/verify` (ausente → 401). */
   principals: Map<string, TestPrincipal>;
@@ -260,7 +268,14 @@ export interface UpstreamState {
    * una función del id de la ruta (p. ej. para simular una solicitud ajena o inexistente).
    */
   overtime: {
-    submit: UpstreamResponse;
+    /**
+     * Alta de excepción. Función: según el cuerpo y el nº de intento (0, 1, …) de ESTE alta (MD-6A
+     * I-5: reintento con la misma clave); `delayMs` retrasa la respuesta (simula un people lento que
+     * agota el plazo por intento del BFF).
+     */
+    submit:
+      | UpstreamResponse
+      | ((body: Record<string, unknown>, attempt: number) => DelayedUpstreamResponse);
     ownRequests: UpstreamResponse;
     balance: UpstreamResponse;
     teamList: UpstreamResponse;
@@ -495,9 +510,16 @@ const handleOvertime = (
   const route = `${req.method ?? "GET"} ${url.pathname}`;
   const validationMatch = TEAM_VALIDATION_PATH.exec(url.pathname);
   const evidenceMatch = EVIDENCE_ACCESS_PATH.exec(url.pathname);
-  let response: UpstreamResponse | undefined;
+  let response: DelayedUpstreamResponse | undefined;
   if (route === `POST ${OVERTIME_PATHS[0]}`) {
-    response = overtime.submit;
+    const attempt =
+      state.overtimeCalls.filter(
+        (call) => call.method === "POST" && call.path === OVERTIME_PATHS[0],
+      ).length - 1;
+    response =
+      typeof overtime.submit === "function"
+        ? overtime.submit(body ?? {}, attempt)
+        : overtime.submit;
   } else if (route === `GET ${OVERTIME_PATHS[1]}`) {
     response = overtime.ownRequests;
   } else if (route === `GET ${OVERTIME_PATHS[2]}`) {
@@ -519,6 +541,17 @@ const handleOvertime = (
   }
   if (response === undefined) {
     send(res, 404, { success: false, code: "NOTFOUND", data: null });
+    return;
+  }
+  const { delayMs } = response;
+  if (delayMs !== undefined && delayMs > 0) {
+    const ready = response;
+    setTimeout(() => {
+      // El BFF pudo abortar por plazo: la conexión ya está cerrada y no hay a quién responder.
+      if (!res.destroyed && !res.writableEnded) {
+        send(res, ready.status, ready.body);
+      }
+    }, delayMs);
     return;
   }
   send(res, response.status, response.body);
@@ -830,7 +863,13 @@ export const buildHarness = async (): Promise<Harness> => {
   );
   container.registerInstance(
     TOKENS.OvertimeClient,
-    new OvertimeClient(baseUrl, key, TEST_TIME_WRITE_KEY, UPSTREAM_TIMEOUT_MS),
+    new OvertimeClient(
+      baseUrl,
+      key,
+      TEST_TIME_WRITE_KEY,
+      UPSTREAM_TIMEOUT_MS,
+      TEST_OVERTIME_SUBMIT_TIMEOUT_MS,
+    ),
   );
   const documentStreamMetrics = new DocumentStreamMetrics();
   container.registerInstance(TOKENS.DocumentStreamMetrics, documentStreamMetrics);

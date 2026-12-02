@@ -13,10 +13,17 @@
  * Cabeceras, claves (C12: escritura en los POST, lectura en los GET), `X-Acting-User-Id` (C13) y
  * fail-closed: núcleo común `time-internal-http.ts`. NO reenvía el token del usuario.
  *
- * Las dos escrituras NO son idempotentes (el contrato no fija clave de idempotencia): se hace UN solo
- * intento. Reintentar tras un fallo ambiguo devolvería al usuario un 409 por su propia primera
- * escritura (`TIMOVT0006` por el `EXCLUDE`, o `TIMOVT0009` por el cambio de estado). Las lecturas
- * reintentan ante fallo transitorio como el resto de clientes.
+ * Alta de excepción (MD-6A, I-5, D-5.1): con `clientRequestId` (la `Idempotency-Key` del portal) people
+ * la trata de forma idempotente (misma clave y mismo contenido → 201 con la existente, sin re-adjuntar
+ * evidencias ni re-emitir eventos; contenido distinto → 422 `TIMOVT0013` `OVERTIME_EXCEPTION_IDEMPOTENCY_CONFLICT`), así que se
+ * reintenta ante fallo transitorio con la utilidad estándar (máx. `MAX_TRANSIENT_ATTEMPTS`). Sin clave
+ * (clientes antiguos) sigue siendo UN solo intento. En ambos casos el plazo POR INTENTO es propio,
+ * `OVERTIME_SUBMIT_TIMEOUT_MS` (8 s), no el global `UPSTREAM_TIMEOUT_MS`: el alta hace más trabajo en
+ * people (cerrojos por empleado, solapes, evidencias) y un 503 falso empuja al usuario a reintentar.
+ *
+ * La validación del supervisor NO es idempotente (sin clave en el contrato): UN solo intento.
+ * Reintentar tras un fallo ambiguo devolvería un 409 por su propia primera escritura (`TIMOVT0009`
+ * por el cambio de estado). Las lecturas reintentan ante fallo transitorio como el resto de clientes.
  *
  * La respuesta de people se valida de forma estricta y se PROYECTA a los campos del contrato: un campo
  * extra se descarta (p. ej. el comentario del supervisor en el «item propio», D7) y un campo ausente o
@@ -87,6 +94,13 @@ const CATEGORY_VALUES: ReadonlySet<string> = new Set(OVERTIME_CATEGORIES);
 const RESULT_VALUES: ReadonlySet<string> = new Set(SUPERVISOR_VALIDATION_RESULTS);
 const ANSWER_VALUES: ReadonlySet<string> = new Set(SUPERVISOR_VALIDATION_ANSWERS);
 const MAX_EVIDENCE_IDS = 5;
+
+/**
+ * Plazo POR INTENTO del alta de excepción (MD-6A, I-5), solo para esa llamada (el global de 3 s no
+ * cambia). Peor caso con clave: 3 × 8 s + backoff (< 1 s) ≈ 25 s, muy por debajo del `requestTimeout`
+ * de Fastify (170 s) y de Traefik (180 s).
+ */
+export const OVERTIME_SUBMIT_TIMEOUT_MS = 8_000;
 
 // ───────────────────────────── Validación estricta del contrato ─────────────────────────────
 
@@ -302,6 +316,13 @@ const SUBMIT_ERRORS: Readonly<Record<string, MappedError>> = {
   TIMOVT0007: { status: 422, key: "OVERTIME_EVIDENCE_REQUIRED", propagateDetails: false },
   TIMOVT0008: { status: 422, key: "OVERTIME_EXCEPTIONS_DISABLED", propagateDetails: false },
   TIMOVT0011: { status: 422, key: "OVERTIME_REQUEST_INVALID_SPAN", propagateDetails: false },
+  // MD-6A I-5: la `Idempotency-Key` ya se usó para otra solicitud con distinto contenido. Código de
+  // people `TIMOVT0013` (`OVERTIME_EXCEPTION_IDEMPOTENCY_CONFLICT`, alineado al integrar MD-6A).
+  TIMOVT0013: {
+    status: 422,
+    key: "OVERTIME_IDEMPOTENCY_KEY_REUSED",
+    propagateDetails: false,
+  },
   TIMCLK0012: ACTOR_MISMATCH,
 };
 
@@ -338,7 +359,10 @@ const EVIDENCE_ACCESS_ERRORS: Readonly<Record<string, MappedError>> = {
 
 // ───────────────────────────── Cliente ─────────────────────────────
 
-type CallSpec<T> = Omit<TimeInternalCall<T>, "timeoutMs" | "log">;
+/** `timeoutMs` opcional: por defecto el global del cliente; el alta de excepción fija el suyo. */
+type CallSpec<T> = Omit<TimeInternalCall<T>, "timeoutMs" | "log"> & {
+  readonly timeoutMs?: number;
+};
 
 /** Query string con solo los parámetros presentes (los defectos los aplica people). */
 const queryOf = (params: Readonly<Record<string, string | number | undefined>>): string => {
@@ -360,6 +384,8 @@ export class OvertimeClient implements IOvertimeClient {
     private readonly readKey: string,
     private readonly writeKey: string,
     private readonly timeoutMs: number,
+    /** Plazo por intento del alta de excepción (I-5); los tests lo acortan. */
+    private readonly submitTimeoutMs: number = OVERTIME_SUBMIT_TIMEOUT_MS,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
   }
@@ -381,9 +407,15 @@ export class OvertimeClient implements IOvertimeClient {
         endAt: request.endAt.toISOString(),
         justification: request.justification,
         evidenceDocumentIds: [...request.evidenceDocumentIds],
+        ...(request.clientRequestId === undefined
+          ? {}
+          : { clientRequestId: request.clientRequestId }),
       },
       successStatus: 201,
-      retryTransient: false,
+      // Con clave, people es idempotente: el reintento (mismo cuerpo, misma clave) no duplica ni
+      // devuelve un falso 409. Sin clave, un solo intento (comportamiento previo).
+      retryTransient: request.clientRequestId !== undefined,
+      timeoutMs: this.submitTimeoutMs,
       errors: SUBMIT_ERRORS,
       parse: parseSubmittedException,
     });
@@ -499,6 +531,6 @@ export class OvertimeClient implements IOvertimeClient {
   }
 
   private call<T>(spec: CallSpec<T>): Promise<T> {
-    return callTimeInternal({ ...spec, timeoutMs: this.timeoutMs, log });
+    return callTimeInternal({ ...spec, timeoutMs: spec.timeoutMs ?? this.timeoutMs, log });
   }
 }

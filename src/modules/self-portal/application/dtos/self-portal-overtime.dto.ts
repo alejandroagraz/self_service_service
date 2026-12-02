@@ -63,6 +63,24 @@ const INSTANT_MESSAGE = "debe ser un instante ISO 8601 con zona (Z u offset ±HH
 
 // ───────────────────────────── Peticiones ─────────────────────────────
 
+/**
+ * Cabeceras de `POST /me/overtime-exceptions` (MD-6A, I-5, D-5.1). `Idempotency-Key` es OPCIONAL: un
+ * uuid v4 por ENVÍO LÓGICO del formulario (el portal la conserva en los reintentos manuales y la
+ * renueva solo tras éxito, si cambia el contenido o al cerrar). Viaja a people como `clientRequestId`.
+ * Misma validación que la de la marcación (`ClockPunchHeadersDto`): presente pero vacía, repetida o que
+ * no sea uuid v4 → 422 `SSVCOM0001`. El controller solo pasa esta cabecera.
+ */
+export class SubmitOvertimeExceptionHeadersDto {
+  @IsOptional()
+  @IsUUID("4", { message: "Idempotency-Key debe ser un UUID v4." })
+  @Doc({
+    format: "uuid",
+    description:
+      "Opcional. UUID v4 por envío lógico del formulario, la misma en sus reintentos: la solicitud no se duplica y un reintento tras un fallo ambiguo no devuelve un falso 409.",
+  })
+  "idempotency-key"?: string;
+}
+
 /** Cuerpo de `POST /me/overtime-exceptions` (contrato 4.4B2 §2.4 + evidencias 4.5A §6, sin `employeeId`). */
 export class SubmitOvertimeExceptionRequestDto {
   @IsOptional()

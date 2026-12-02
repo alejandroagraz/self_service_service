@@ -17,6 +17,8 @@ export interface SubmitMyOvertimeExceptionCommand {
   readonly justification: string;
   /** Ids de evidencias (0–5, ya sin repetir y en minúsculas). */
   readonly evidenceDocumentIds: readonly string[];
+  /** `Idempotency-Key` del cliente (uuid v4, ya validada y en minúsculas) o `undefined` (I-5). */
+  readonly idempotencyKey: string | undefined;
 }
 
 /**
@@ -30,6 +32,11 @@ export interface SubmitMyOvertimeExceptionCommand {
  * `SSVOVT0013` con un detalle por id y people no se llama. people no vuelve a verificarlas: solo guarda
  * los ids y exige al menos uno si el ajuste lo pide (`TIMOVT0007` → 422 `SSVOVT0007`). documents caído
  * → 503 (fail-closed). El BFF no escribe nada (people emite `overtime_request.exception_submitted`).
+ *
+ * Idempotencia (MD-6A, I-5, D-5.1): con `Idempotency-Key` se reenvía a people como `clientRequestId` y
+ * el cliente reintenta SOLO la llamada a people ante fallo transitorio (people devuelve la existente si
+ * la clave y el contenido coinciden; contenido distinto → 422 `SSVOVT0014`). El perfil y la
+ * verificación de evidencias se hacen UNA vez por petición, antes: un reintento no las repite.
  */
 @injectable()
 export class SubmitMyOvertimeExceptionUseCase {
@@ -64,6 +71,7 @@ export class SubmitMyOvertimeExceptionUseCase {
         endAt: command.endAt,
         justification: command.justification,
         evidenceDocumentIds: command.evidenceDocumentIds,
+        clientRequestId: command.idempotencyKey,
       },
     );
     return {

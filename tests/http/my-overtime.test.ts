@@ -19,6 +19,7 @@ import {
   pagedData,
   peopleError,
   TEST_SERVICE_KEY,
+  TEST_OVERTIME_SUBMIT_TIMEOUT_MS,
   TEST_TIME_WRITE_KEY,
   type Harness,
 } from "../support/http-harness";
@@ -43,13 +44,31 @@ const VALID_BODY = {
   justification: "Cierre del incidente del enlace troncal fuera de turno.",
 };
 
-const submit = (payload: unknown, token = TOKEN) =>
+const submit = (payload: unknown, token = TOKEN, extraHeaders: Record<string, string> = {}) =>
   h.app.inject({
     method: "POST",
     url: `${API}/me/overtime-exceptions`,
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      ...extraHeaders,
+    },
     payload: payload as Record<string, unknown>,
   });
+
+const CREATED = {
+  id: REQUEST_ID,
+  status: "PENDING_SUPERVISOR_VALIDATION",
+  requestedMinutes: 120,
+  exceededLimits: ["DAILY"],
+  supervisorValidation: null,
+};
+
+/** Cuerpos de las altas recibidas por people (en orden). */
+const submitBodies = () =>
+  h.upstream.overtimeCalls
+    .filter((call) => call.method === "POST" && call.path.endsWith("/overtime-exceptions"))
+    .map((call) => call.body ?? {});
 
 const get = (path: string, token = TOKEN) =>
   h.app.inject({
@@ -242,6 +261,105 @@ test("503 fail-closed y UN solo intento: caída, código no previsto, status cam
     assert.equal(res.json().code, "SSVSLF0002");
     assert.equal(h.upstream.overtimeCalls.length, 1, "la escritura no idempotente no se reintenta");
   }
+});
+
+// ───────────── Idempotencia del alta (MD-6A, I-5, D-5.1) ─────────────
+
+test("I-5: con Idempotency-Key viaja como clientRequestId (en minúsculas) y un 5xx del 1er intento se reintenta con la MISMA clave → 201", async () => {
+  const key = randomUUID();
+  h.upstream.overtime.submit = (_body, attempt) =>
+    attempt === 0
+      ? { status: 503, body: { success: false, code: "PPLCOM0004" } }
+      : createdData(CREATED);
+  const res = await submit(VALID_BODY, TOKEN, { "idempotency-key": key.toUpperCase() });
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.json().data.id, REQUEST_ID);
+  const bodies = submitBodies();
+  assert.equal(bodies.length, 2, "un reintento tras el fallo transitorio");
+  assert.equal(bodies[0].clientRequestId, key);
+  assert.deepEqual(bodies[1], bodies[0], "el reintento repite el cuerpo íntegro, misma clave");
+});
+
+test("I-5: con clave, un intento que agota el plazo por intento se reintenta con la misma clave → 201", async () => {
+  const key = randomUUID();
+  h.upstream.overtime.submit = (_body, attempt) =>
+    attempt === 0
+      ? { ...createdData(CREATED), delayMs: TEST_OVERTIME_SUBMIT_TIMEOUT_MS + 500 }
+      : createdData(CREATED);
+  const res = await submit(VALID_BODY, TOKEN, { "idempotency-key": key });
+  assert.equal(res.statusCode, 201);
+  const bodies = submitBodies();
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies.every((body) => body.clientRequestId === key));
+});
+
+test("I-5: con clave, fallo transitorio persistente → máx. 3 intentos y 503; un 4xx de contrato no se reintenta", async () => {
+  h.upstream.overtime.submit = { status: 503, body: { success: false, code: "PPLCOM0004" } };
+  const down = await submit(VALID_BODY, TOKEN, { "idempotency-key": randomUUID() });
+  assert.equal(down.statusCode, 503);
+  assert.equal(down.json().code, "SSVSLF0002");
+  assert.equal(submitBodies().length, 3);
+
+  h.upstream.overtimeCalls.length = 0;
+  h.upstream.overtime.submit = peopleError(409, "TIMOVT0006");
+  const overlap = await submit(VALID_BODY, TOKEN, { "idempotency-key": randomUUID() });
+  assert.equal(overlap.statusCode, 409);
+  assert.equal(overlap.json().code, "SSVOVT0006");
+  assert.equal(submitBodies().length, 1);
+});
+
+test("I-5: sin Idempotency-Key no viaja clientRequestId y se hace UN solo intento, también ante timeout", async () => {
+  h.upstream.overtime.submit = { status: 503, body: { success: false, code: "PPLCOM0004" } };
+  const down = await submit(VALID_BODY);
+  assert.equal(down.statusCode, 503);
+  assert.equal(submitBodies().length, 1);
+  assert.equal("clientRequestId" in submitBodies()[0], false);
+
+  h.upstream.overtimeCalls.length = 0;
+  h.upstream.overtime.submit = {
+    ...createdData(CREATED),
+    delayMs: TEST_OVERTIME_SUBMIT_TIMEOUT_MS + 500,
+  };
+  const slow = await submit(VALID_BODY);
+  assert.equal(slow.statusCode, 503);
+  assert.equal(submitBodies().length, 1);
+});
+
+test("I-5: Idempotency-Key inválida (no UUID v4, vacía o repetida) → 422 SSVCOM0001 y people no se llama", async () => {
+  const cases: Record<string, string>[] = [
+    { "idempotency-key": "no-es-uuid" },
+    { "idempotency-key": "" },
+    // UUID v1: no es v4.
+    { "idempotency-key": "6b2c1a10-8f3e-11ee-b9d1-0242ac120002" },
+  ];
+  for (const headers of cases) {
+    const res = await submit(VALID_BODY, TOKEN, headers);
+    assert.equal(res.statusCode, 422, JSON.stringify(headers));
+    assert.equal(res.json().code, "SSVCOM0001");
+    assert.equal(res.json().errors[0].field, "idempotency-key");
+  }
+  const repeated = await h.app.inject({
+    method: "POST",
+    url: `${API}/me/overtime-exceptions`,
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+      "idempotency-key": [randomUUID(), randomUUID()],
+    },
+    payload: VALID_BODY,
+  });
+  assert.equal(repeated.statusCode, 422);
+  assert.equal(repeated.json().code, "SSVCOM0001");
+  assert.equal(h.upstream.overtimeCalls.length, 0);
+});
+
+test("I-5: clave reutilizada con otro contenido (people 422 TIMOVT0013) → 422 SSVOVT0014, sin reintento", async () => {
+  h.upstream.overtime.submit = peopleError(422, "TIMOVT0013", [{ field: "x", issue: "y" }]);
+  const res = await submit(VALID_BODY, TOKEN, { "idempotency-key": randomUUID() });
+  assert.equal(res.statusCode, 422);
+  assert.equal(res.json().code, "SSVOVT0014");
+  assert.deepEqual(res.json().errors, []);
+  assert.equal(submitBodies().length, 1);
 });
 
 test("403 SSVCOM0003 sin self_service:punch y 404 SSVSLF0001 sin ficha: people (time) no se llama", async () => {
