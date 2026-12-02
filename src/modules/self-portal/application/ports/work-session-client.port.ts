@@ -72,9 +72,10 @@ export interface OverrunAnswerResultDto {
 export interface IWorkSessionClient {
   /**
    * `POST /time/internal/work-sessions/punches` (clave de escritura). Idempotente por
-   * `clockPunchId`. Errores: 409 `SSVCLK0002` (`TIMCLK0005`/`TIMCLK0010`, con `errors`), 409
-   * `SSVCLK0003` (`TIMCLK0006`), 422 `SSVCLK0001` (`TIMCLK0011`), 403 `SSVCOM0003` (`TIMCLK0012`),
-   * 503 `SSVSLF0002` (resto).
+   * `clockPunchId`. Errores: 409 `SSVCLK0002` (`TIMCLK0005`/`TIMCLK0010`, con `errors`:
+   * `openSessionId`/`abandonAt` con la jornada abierta o `closedSessionId`/`closedSessionStatus` con
+   * la ya cerrada, M9), 409 `SSVCLK0003` (`TIMCLK0006`: `opensAt`, y la jornada cerrada si la hay),
+   * 422 `SSVCLK0001` (`TIMCLK0011`), 403 `SSVCOM0003` (`TIMCLK0012`), 503 `SSVSLF0002` (resto).
    */
   punch(caller: WorkSessionCaller, request: PunchRequest): Promise<WorkSessionDto>;
 

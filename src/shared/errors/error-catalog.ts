@@ -124,15 +124,20 @@ export const ERRORS = define({
     statusCode: 422,
   },
   // people rechaza la secuencia: jornada ya abierta en la misma ventana o en su ventana de avisos
-  // (`TIMCLK0005`, `errors` con `openSessionId` y `abandonAt`) o salida/pausa sin jornada abierta
-  // (`TIMCLK0010`). Los `errors` de people se propagan.
+  // (`TIMCLK0005`, `errors` con `openSessionId` y `abandonAt`), jornada YA CERRADA en la ventana del
+  // turno o en el día natural (`TIMCLK0005`, `errors` con `closedSessionId` y `closedSessionStatus`;
+  // M9, MD-2: el portal solo dice «tu jornada ya está cerrada» si no es `ABSENT`) o salida/pausa sin
+  // jornada abierta (`TIMCLK0010`, sin esos detalles). Una carrera de único en people llega sin
+  // detalles. Los `errors` de people se propagan.
   CLOCK_PUNCH_INVALID_TRANSITION: {
     code: "SSVCLK0002",
     message: "La acción de marcación no es válida para su estado de jornada actual.",
     statusCode: 409,
   },
   // Entrada antes de la apertura de la ventana del turno (`TIMCLK0006`). El detalle `opensAt` lleva
-  // el instante ISO de la apertura cuando people lo conoce; si no, `errors` va vacío.
+  // el instante ISO de la apertura cuando people lo conoce; si no, `errors` va vacío. Si la jornada del
+  // turno vigente ya está cerrada y hay una ventana posterior (M9, MD-2), además `closedSessionId` y
+  // `closedSessionStatus` (tras `opensAt`).
   CLOCK_PUNCH_OUTSIDE_SHIFT_WINDOW: {
     code: "SSVCLK0003",
     message: "No se puede marcar la entrada fuera de la ventana de su turno.",

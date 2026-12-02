@@ -180,6 +180,7 @@ test("Idempotency-Key inválida (no uuid, uuid v1, vacía) → 422 SSVCOM0001 si
 
 test("mapeo de códigos de people: cada uno a su código del BFF, propagando los detalles previstos, sin escribir", async () => {
   const openSession = randomUUID();
+  const closedSession = randomUUID();
   const cases = [
     {
       people: peopleError(409, "TIMCLK0005", [
@@ -200,6 +201,35 @@ test("mapeo de códigos de people: cada uno a su código del BFF, propagando los
       status: 409,
       code: "SSVCLK0003",
       errors: [{ field: "opensAt", issue: "2026-11-23T11:00:00.000Z" }],
+    },
+    // M9 (MD-2): jornada YA CERRADA (día natural o ventana del turno sin otra posterior). El portal
+    // distingue el caso por `closedSessionId` y no dice «ya está cerrada» con `ABSENT` (C-11).
+    {
+      people: peopleError(409, "TIMCLK0005", [
+        { field: "closedSessionId", issue: closedSession },
+        { field: "closedSessionStatus", issue: "COMPLETED" },
+      ]),
+      status: 409,
+      code: "SSVCLK0002",
+      errors: [
+        { field: "closedSessionId", issue: closedSession },
+        { field: "closedSessionStatus", issue: "COMPLETED" },
+      ],
+    },
+    // M9 (c): jornada del turno vigente cerrada y otra ventana posterior a la vista.
+    {
+      people: peopleError(409, "TIMCLK0006", [
+        { field: "opensAt", issue: "2026-11-24T11:00:00.000Z" },
+        { field: "closedSessionId", issue: closedSession },
+        { field: "closedSessionStatus", issue: "ABSENT" },
+      ]),
+      status: 409,
+      code: "SSVCLK0003",
+      errors: [
+        { field: "opensAt", issue: "2026-11-24T11:00:00.000Z" },
+        { field: "closedSessionId", issue: closedSession },
+        { field: "closedSessionStatus", issue: "ABSENT" },
+      ],
     },
     { people: peopleError(409, "TIMCLK0010"), status: 409, code: "SSVCLK0002", errors: [] },
     {
