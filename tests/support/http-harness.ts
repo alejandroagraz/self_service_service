@@ -166,6 +166,11 @@ const notUsedHere = (): never => {
 export class InMemoryUnitOfWork implements IUnitOfWork {
   readonly punches: StoredPunch[] = [];
   readonly outbox: OutboxEventDraft[] = [];
+  /**
+   * Si no es `null`, el COMMIT de cada `withTenant` falla con este error tras ejecutar el job (fallo de
+   * persistencia del BFF: BD caída, RLS, conexión rota…) y nada se guarda. Lo limpia `reset()`.
+   */
+  failCommitWith: Error | null = null;
 
   async withTenant<T>(tenantId: string, job: TenantScopedJob<T>): Promise<T> {
     const stagedPunches: StoredPunch[] = [];
@@ -184,6 +189,9 @@ export class InMemoryUnitOfWork implements IUnitOfWork {
       },
     };
     const result = await job(repos);
+    if (this.failCommitWith !== null) {
+      throw this.failCommitWith;
+    }
     // COMMIT: solo si el job no lanzó (un 409 no deja rastro).
     this.punches.push(...stagedPunches);
     this.outbox.push(...stagedOutbox);
@@ -210,6 +218,7 @@ export class InMemoryUnitOfWork implements IUnitOfWork {
   reset(): void {
     this.punches.length = 0;
     this.outbox.length = 0;
+    this.failCommitWith = null;
   }
 }
 
@@ -281,10 +290,17 @@ export interface UpstreamState {
       /** Kind del documento: con `?kind=` distinto, 404 (filtro M-3 de documents). */
       kind?: string;
       headers?: Record<string, string>;
+      /** Cabeceras 200 y el cuerpo SIN terminar: la conexión queda abierta hasta que el BFF la cierre. */
+      hang?: boolean;
     }
   >;
   /** Peticiones recibidas en documents `/internal/:id/content` (cabeceras de confianza). */
   documentsCalls: DocumentsCall[];
+  /**
+   * Una promesa por petición a `/internal/:id/content`, en orden de llegada (NO se vacía con
+   * `documentsCalls`): se resuelve al cerrarse su respuesta (descarga terminada o abortada por el BFF).
+   */
+  documentsResponsesClosed: Promise<void>[];
   /** Respuesta de absences `/internal/employee-month-absences`. */
   monthAbsences: UpstreamResponse;
   /** Respuesta de absences `/internal/employee-requests` (contrato 4.4A §1.4). */
@@ -358,6 +374,11 @@ export interface DocumentsCall {
   readonly serviceName: string | undefined;
   readonly apiKey: string | undefined;
   readonly authorization: string | undefined;
+  /**
+   * Cabecera de actor, SOLO presente si llegó (el BFF NUNCA la envía a documents: MD-5 DEC-59 b / C-7).
+   * Ausente en vez de `undefined` para no romper las comparaciones `deepEqual` de los registros.
+   */
+  readonly actingUserId?: string;
 }
 
 const headerOf = (req: IncomingMessage, name: string): string | undefined => {
@@ -674,7 +695,17 @@ const handle = (
       serviceName: headerOf(req, "x-service-name"),
       apiKey: headerOf(req, "x-internal-api-key"),
       authorization: headerOf(req, "authorization"),
+      ...(headerOf(req, "x-acting-user-id") === undefined
+        ? {}
+        : { actingUserId: headerOf(req, "x-acting-user-id") }),
     });
+    // `close` de la RESPUESTA (no del socket, que se reutiliza con keep-alive): con el cuerpo colgado
+    // solo llega cuando el BFF corta la conexión.
+    state.documentsResponsesClosed.push(
+      new Promise<void>((resolve) => {
+        res.once("close", () => resolve());
+      }),
+    );
     const document = state.documents.get(documentId);
     if (
       document === undefined ||
@@ -693,6 +724,10 @@ const handle = (
       "content-length": String(document.pdf.length),
       ...document.headers,
     });
+    if (document.hang === true) {
+      res.write(document.pdf.subarray(0, Math.max(1, document.pdf.length - 1)));
+      return;
+    }
     res.end(document.pdf);
     return;
   }
@@ -738,6 +773,7 @@ export const buildHarness = async (): Promise<Harness> => {
     payrollCalls: [],
     documents: new Map(),
     documentsCalls: [],
+    documentsResponsesClosed: [],
     monthAbsences: { status: 200, body: { success: true, data: [] } },
     absenceRequests: { status: 200, body: { success: true, data: [] } },
     absencesCalls: [],

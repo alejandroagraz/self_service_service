@@ -40,6 +40,10 @@ export interface OutboundEvent {
   /** `sequence_number` crudo de la fila de `outbox_events`, como lo entrega el driver `pg`. */
   readonly sequence: string;
   readonly payload: Record<string, unknown>;
+  /** `aggregate_type` de la fila de `outbox_events` (M1, MD-5): viaja al final del sobre. */
+  readonly aggregateType: string;
+  /** `aggregate_id` de la fila de `outbox_events` (M1, MD-5): viaja al final del sobre. */
+  readonly aggregateId: string;
 }
 
 export interface IEventPublisher {
@@ -61,6 +65,9 @@ export class RabbitMqEventPublisher implements IEventPublisher {
         occurred_at: event.occurredAt,
         sequence: toEnvelopeSequence(event.sequence),
         payload: event.payload,
+        // M1 (MD-5): claves nuevas AL FINAL; el resto del sobre, idéntico y en el mismo orden.
+        aggregate_type: event.aggregateType,
+        aggregate_id: event.aggregateId,
       }),
       "utf8",
     );

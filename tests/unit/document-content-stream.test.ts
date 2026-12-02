@@ -10,7 +10,9 @@
  *   e) el consumidor destruye el stream (corte del navegador; también a través de Fastify) → el socket
  *      aguas arriba se cierra (`client_closed`);
  *   f) timeout de cabeceras → UN solo intento y `SSVSLF0002` (un 503 o un reset sí se reintentan);
- *   g) descarga completa → ningún temporizador colgado.
+ *   g) descarga completa → ningún temporizador colgado;
+ *   h) MD-5 C-8: `discard()` del BFF (rastro de auditoría no persistido) → el socket aguas arriba se
+ *      cierra y NO cuenta como corte (ni `client_closed` ni plazo).
  */
 import "../support/test-env";
 
@@ -346,4 +348,25 @@ test("g) descarga completa: sin temporizadores colgados ni cortes registrados", 
   assert.equal(content.stream.destroyed, true);
   assert.equal(timers(), before, "quedaron temporizadores activos tras la descarga");
   assert.deepEqual(aborts, []);
+});
+
+test("h) discard del BFF antes de servir: el socket aguas arriba se cierra y no cuenta como corte", async () => {
+  mode = "hang";
+  const { client, aborts } = clientWith({ idleMs: 5_000, maxDurationMs: 10_000 });
+  const content = await client.openContent(caller, randomUUID(), ERRORS);
+  const socketClosed = upstreamSocketClosed;
+
+  content.discard();
+  content.discard(); // idempotente
+
+  assert.equal(
+    await settlesWithin(socketClosed, 1_000),
+    true,
+    "el socket aguas arriba sigue abierto",
+  );
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  assert.equal(content.stream.destroyed, true);
+  assert.deepEqual(aborts, [], "un descarte del BFF no es client_closed ni plazo vencido");
 });

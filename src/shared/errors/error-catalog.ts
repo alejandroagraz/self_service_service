@@ -82,6 +82,15 @@ export const ERRORS = define({
     statusCode: 503,
     quiet: true,
   },
+  // La persistencia PROPIA del BFF (PostgreSQL: transacción con su fila de Outbox) falló, p. ej. al
+  // registrar el rastro WORM de un acceso (`overtime_request.evidence_accessed`, MD-5 C-8). No es un
+  // hermano caído (eso es `SSVSLF0002`) ni culpa del usuario: 503 y fail-closed (no se sirve nada).
+  // El emisor registra la causa; el `errorHandler` registra el rechazo.
+  INTERNAL_PERSISTENCE_UNAVAILABLE: {
+    code: "SSVCOM0014",
+    message: "No se pudo registrar la operación; reintente en unos segundos.",
+    statusCode: 503,
+  },
 
   // ===== SLF — autoservicio del empleado (perfil, nómina, marcaciones) =====
   // El usuario autenticado no está vinculado a ningún empleado en people (404 EMPLOYEE_NOT_LINKED

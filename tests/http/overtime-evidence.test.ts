@@ -5,7 +5,10 @@
  *     `x-employee-id` del principal, UN solo intento), mapeos 413/415/422/429/503 y limitador por usuario;
  *   - `POST /me/overtime-exceptions` con `evidenceDocumentIds`: `verify` previo y `TIMOVT0007`;
  *   - descargas `GET /me/overtime-requests/:id/evidence/:documentId` y `/team/…`: people confirma el
- *     acceso (`evidence-access`) y el contenido llega con `x-employee-id` = el dueño.
+ *     acceso (`evidence-access`) y el contenido llega con `x-employee-id` = el dueño;
+ *   - M16 (MD-5 § 9.2, C-8): la descarga `TEAM` encola `overtime_request.evidence_accessed` en el Outbox
+ *     del BFF (payload exacto); `SELF` no emite; si el registro falla, fail-closed con 503 `SSVCOM0014`,
+ *     la descarga se aborta aguas arriba sin servir bytes y sin contar como `client_closed`.
  */
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -24,6 +27,7 @@ import {
   type Harness,
 } from "../support/http-harness";
 import { balanceJson, ownItemJson, teamItemJson } from "../support/overtime-fixtures";
+import { METRICS_ROUTE } from "../../src/shared/infrastructure/http/metrics";
 
 let h: Harness;
 
@@ -125,6 +129,7 @@ after(async () => {
 });
 
 beforeEach(() => {
+  h.uow.reset();
   h.upstream.peopleStatus = null;
   h.upstream.documentsApiCalls.length = 0;
   h.upstream.documentsCalls.length = 0;
@@ -529,4 +534,144 @@ test("M-3: las descargas de evidencia piden ?kind=OVERTIME_EVIDENCE; un recibo p
     "toda descarga de evidencia viaja con ?kind=OVERTIME_EVIDENCE",
   );
   assert.equal(h.upstream.documentsCalls.length, 3);
+});
+
+// ─────────────── M16: rastro WORM de la descarga de evidencias del equipo (MD-5) ───────────────
+
+/** Valor actual de `self_service_document_stream_aborts_total{reason}`. */
+const streamAborts = async (reason: string): Promise<number> => {
+  const res = await h.app.inject({ method: "GET", url: METRICS_ROUTE });
+  const line = res.body
+    .split("\n")
+    .find((row) => row.startsWith(`self_service_document_stream_aborts_total{reason="${reason}"}`));
+  assert.ok(line !== undefined, `serie ${reason} ausente`);
+  return Number(line.split(" ").pop());
+};
+
+/** `true` si la promesa se resuelve antes de `ms`. */
+const settlesWithin = async (promise: Promise<unknown>, ms: number): Promise<boolean> => {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([promise.then(() => true), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+test("M16 TEAM: encola UNA fila overtime_request.evidence_accessed con el payload snake_case exacto", async () => {
+  const token = freshToken();
+  const actorUserId = h.upstream.principals.get(token)?.userId;
+  const res = await get(`/team/overtime-exceptions/${REQUEST_ID}/evidence/${EVIDENCE_B}`, token);
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.rawPayload, PNG);
+
+  assert.equal(h.uow.outbox.length, 1);
+  const [row] = h.uow.outbox;
+  assert.equal(row.aggregateType, "overtime_request");
+  assert.equal(row.aggregateId, REQUEST_ID);
+  assert.equal(row.eventType, "overtime_request.evidence_accessed");
+  assert.equal(row.tenantId, TENANT);
+  assert.deepEqual(Object.keys(row.payload), [
+    "overtime_request_id",
+    "document_id",
+    "employee_id",
+    "actor_user_id",
+    "actor_employee_id",
+    "accessed_at",
+  ]);
+  assert.deepEqual(row.payload, {
+    overtime_request_id: REQUEST_ID,
+    document_id: EVIDENCE_B,
+    // El DUEÑO que devuelve people (el subordinado), no el actor.
+    employee_id: SUBORDINATE,
+    actor_user_id: actorUserId,
+    actor_employee_id: EMPLOYEE,
+    accessed_at: h.clock.now().toISOString(),
+  });
+});
+
+test("M16 SELF: la descarga de una evidencia propia NO emite", async () => {
+  const res = await get(`/me/overtime-requests/${REQUEST_ID}/evidence/${EVIDENCE_A}`, freshToken());
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.rawPayload, PNG);
+  assert.equal(h.uow.outbox.length, 0);
+});
+
+test("M16 TEAM: 403 de people → no emite y documents no se llama; 404 de documents → no emite", async () => {
+  h.upstream.evidenceAccess = peopleError(403, "TIMOVT0010");
+  const denied = await get(
+    `/team/overtime-exceptions/${REQUEST_ID}/evidence/${EVIDENCE_B}`,
+    freshToken(),
+  );
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.json().code, "SSVOVT0010");
+  assert.equal(h.upstream.documentsCalls.length, 0);
+  assert.equal(h.uow.outbox.length, 0);
+
+  h.upstream.evidenceAccess = (_requestId, query) =>
+    okData({ employeeId: query.scope === "TEAM" ? SUBORDINATE : query.actorEmployeeId });
+  h.upstream.documents.delete(EVIDENCE_B);
+  const missing = await get(
+    `/team/overtime-exceptions/${REQUEST_ID}/evidence/${EVIDENCE_B}`,
+    freshToken(),
+  );
+  assert.equal(missing.statusCode, 404);
+  assert.equal(missing.json().code, "SSVDOC0001");
+  assert.equal(h.uow.outbox.length, 0);
+});
+
+for (const hang of [true, false]) {
+  test(`M16 TEAM fail-closed (${hang ? "cuerpo en vuelo" : "cuerpo completo"}): el registro falla → 503 SSVCOM0014, sin bytes, stream abortado aguas arriba y sin contar client_closed`, async () => {
+    h.upstream.documents.set(EVIDENCE_B, {
+      status: 200,
+      pdf: PNG,
+      owner: SUBORDINATE,
+      kind: "OVERTIME_EVIDENCE",
+      hang,
+    });
+    h.uow.failCommitWith = new Error("conexión con PostgreSQL perdida");
+    const clientClosedBefore = await streamAborts("client_closed");
+    const idleBefore = await streamAborts("idle");
+    const deadlineBefore = await streamAborts("deadline");
+
+    const res = await get(
+      `/team/overtime-exceptions/${REQUEST_ID}/evidence/${EVIDENCE_B}`,
+      freshToken(),
+    );
+
+    assert.equal(res.statusCode, 503);
+    assert.match(String(res.headers["content-type"]), /application\/json/);
+    assert.equal(res.json().code, "SSVCOM0014");
+    assert.notEqual(res.json().code, "SSVSLF0002");
+    assert.equal(res.rawPayload.includes(PNG.subarray(0, 8)), false, "no se sirvió ningún byte");
+    assert.equal(h.uow.outbox.length, 0);
+    assert.equal(h.upstream.documentsCalls.length, 1, "documents sí se llamó (cabeceras 200)");
+    if (hang) {
+      assert.equal(
+        await settlesWithin(h.upstream.documentsResponsesClosed.at(-1) ?? Promise.resolve(), 1_000),
+        true,
+        "el socket hacia documents sigue abierto: el stream no se abortó aguas arriba",
+      );
+    }
+    assert.equal(await streamAborts("client_closed"), clientClosedBefore);
+    assert.equal(await streamAborts("idle"), idleBefore);
+    assert.equal(await streamAborts("deadline"), deadlineBefore);
+  });
+}
+
+test("C-7 / DEC-59 b: el BFF nunca envía X-Acting-User-Id a documents (SELF ni TEAM)", async () => {
+  const token = freshToken();
+  assert.equal(
+    (await get(`/me/overtime-requests/${REQUEST_ID}/evidence/${EVIDENCE_A}`, token)).statusCode,
+    200,
+  );
+  assert.equal(
+    (await get(`/team/overtime-exceptions/${REQUEST_ID}/evidence/${EVIDENCE_B}`, token)).statusCode,
+    200,
+  );
+  assert.equal(h.upstream.documentsCalls.length, 2);
+  assert.ok(h.upstream.documentsCalls.every((call) => call.actingUserId === undefined));
 });

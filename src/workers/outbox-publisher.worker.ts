@@ -249,6 +249,8 @@ export class OutboxPublisherWorker {
           occurredAt: event.createdAt.toISOString(),
           sequence: event.sequenceNumber,
           payload: event.payload,
+          aggregateType: event.aggregateType,
+          aggregateId: event.aggregateId,
         });
         await this.markPublished(event.id);
       } catch (error) {

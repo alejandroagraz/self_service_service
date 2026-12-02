@@ -57,6 +57,8 @@ export class IdleTimeoutStream extends Transform {
   private forwarded = 0;
   private timedOutBy: StreamTimeoutReason | null = null;
   private closedByConsumer = false;
+  /** Descartada a propósito por el BFF antes de servir nada (ver `discard`). */
+  private discardedByServer = false;
 
   constructor(
     limits: StreamTimeoutLimits,
@@ -107,10 +109,30 @@ export class IdleTimeoutStream extends Transform {
     clearTimeout(this.deadlineTimer);
     // Destruida SIN error antes de entregar el final: la cortó el consumidor (Fastify destruye el
     // payload cuando el navegador cierra). Un fallo de documents llega aquí CON error (`pipeline`).
-    if (error === null && this.timedOutBy === null && !this.readableEnded) {
+    if (
+      error === null &&
+      this.timedOutBy === null &&
+      !this.discardedByServer &&
+      !this.readableEnded
+    ) {
       this.closedByConsumer = true;
     }
     callback(error);
+  }
+
+  /**
+   * Descarte DELIBERADO del BFF antes de entregar el stream a nadie (MD-5 C-8: el rastro WORM de un
+   * acceso no se pudo persistir y la descarga se aborta fail-closed). No es un corte del navegador ni
+   * un plazo vencido: `abortReason` queda en `null` y la métrica `…_stream_aborts_total` NO lo cuenta
+   * (tampoco como `client_closed`). La destrucción sin error cierra la tubería y el `close` aborta el
+   * controlador del intento (socket hacia documents liberado). Idempotente.
+   */
+  discard(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.discardedByServer = true;
+    this.destroy();
   }
 
   /** Bytes retenidos en esta etapa que el consumidor aún no ha recogido. */
@@ -135,7 +157,7 @@ export interface WatchedBodyOptions {
   readonly timeoutError: (reason: StreamTimeoutReason) => Error;
   /** Se llama UNA vez al cerrarse la etapa sin haber entregado el cuerpo entero. */
   readonly onAbort: (reason: DocumentStreamAbortReason, bytesForwarded: number) => void;
-  /** Se llama UNA vez si documents (o la red) falla a mitad del cuerpo. */
+  /** Se llama UNA vez si documents (o la red) falla a mitad del cuerpo (nunca tras un `discard`). */
   readonly onUpstreamError: (error: Error, bytesForwarded: number) => void;
 }
 

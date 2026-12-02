@@ -43,6 +43,13 @@ export interface DocumentContentStream {
   readonly contentLength: number | null;
   /** Cabeceras de descarga de documents presentes (subconjunto de `FORWARDED_DOWNLOAD_HEADERS`). */
   readonly headers: Readonly<Record<string, string>>;
+  /**
+   * Aborta la descarga aguas arriba SIN haber servido nada, por decisión del propio BFF (MD-5 C-8: el
+   * rastro de auditoría del acceso no se pudo persistir). Cierra el stream y el socket hacia documents
+   * y NO cuenta como corte del cliente (`client_closed`) ni como plazo vencido en la métrica de cortes.
+   * Idempotente. Solo tiene sentido ANTES de entregar `stream` a la respuesta.
+   */
+  discard(): void;
 }
 
 /** Qué error del catálogo corresponde a un 404 / 409 de documents en cada uso de `openContent`. */

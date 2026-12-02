@@ -236,7 +236,7 @@ export const registerOvertimePortalRoutes = (app: FastifyInstance): void => {
         summary:
           "El supervisor directo descarga una evidencia de una solicitud excepcional de su equipo.",
         description:
-          "people confirma que el usuario es el supervisor directo de la solicitud (foto al crearla) y que contiene el documentId; si no → 403 SSVOVT0010 sin distinguir ajena de inexistente y documents no se consulta. Binario en stream, sin envelope, con las cabeceras de descarga de documents. Sin parámetros de query. Límite: 60 descargas/min por usuario. people o documents caídos → 503.",
+          "people confirma que el usuario es el supervisor directo de la solicitud (foto al crearla) y que contiene el documentId; si no → 403 SSVOVT0010 sin distinguir ajena de inexistente y documents no se consulta. Binario en stream, sin envelope, con las cabeceras de descarga de documents. Sin parámetros de query. Límite: 60 descargas/min por usuario. people o documents caídos → 503 SSVSLF0002. Auditoría: registra `overtime_request.evidence_accessed` (WORM) en el Outbox del BFF tras las cabeceras de documents y antes del primer byte; si ese registro no se puede persistir, la descarga se aborta sin servir nada → 503 SSVCOM0014.",
         tags: [TAG],
         permission: TEAM_PERMISSION,
         params: OvertimeEvidenceParamsDto,
@@ -248,6 +248,7 @@ export const registerOvertimePortalRoutes = (app: FastifyInstance): void => {
           "SELF_PROFILE_NOT_LINKED",
           "SELF_DOCUMENT_NOT_FOUND",
           "SELF_UPSTREAM_UNAVAILABLE",
+          "INTERNAL_PERSISTENCE_UNAVAILABLE",
         ],
       }),
     },

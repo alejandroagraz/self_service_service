@@ -60,6 +60,7 @@ import { childLogger } from "../../logger/logger";
 import { rootLogger } from "../services/winston-logger";
 import {
   type DocumentStreamAbortObserver,
+  type IdleTimeoutStream,
   type StreamTimeoutLimits,
   watchDownloadBody,
 } from "./idle-timeout-stream";
@@ -390,14 +391,30 @@ export class DocumentsClient implements IDocumentsClient {
         headers[name] = value;
       }
     }
+    const stream = this.watchBody(
+      Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>),
+      controller,
+      documentId,
+    );
     return {
-      stream: this.watchBody(
-        Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>),
-        controller,
-        documentId,
-      ),
+      stream,
       contentLength: parseContentLength(response.headers.get("content-length")),
       headers,
+      discard: () => {
+        if (stream.destroyed) {
+          return;
+        }
+        // Sin métrica de cortes: no es el cliente ni un plazo (MD-5 C-8). El llamador registra la causa.
+        log.info(
+          "El BFF descarta la descarga antes de servirla; se cierra el stream desde documents.",
+          {
+            code: "SELF_DOCUMENT_STREAM_DISCARDED",
+            documentId,
+            bytesBuffered: stream.bytesForwarded,
+          },
+        );
+        stream.discard();
+      },
     };
   }
 
@@ -406,7 +423,11 @@ export class DocumentsClient implements IDocumentsClient {
    * `SSVSLF0002` (si aún no salieron las cabeceras al navegador, Fastify lo responde; si ya salieron,
    * corta la conexión). Log y métrica sin cabeceras ni claves: solo `documentId` y bytes servidos.
    */
-  private watchBody(body: Readable, controller: AbortController, documentId: string): Readable {
+  private watchBody(
+    body: Readable,
+    controller: AbortController,
+    documentId: string,
+  ): IdleTimeoutStream {
     return watchDownloadBody(body, {
       limits: { idleMs: this.contentLimits.idleMs, maxDurationMs: this.contentLimits.maxDurationMs },
       controller,
