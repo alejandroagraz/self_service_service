@@ -13,10 +13,17 @@
  * resuelto en servidor, nunca del cliente). NO reenvía el token del usuario.
  *
  * - Las lecturas reintentan ante fallo transitorio (429/5xx/red) ANTES de recibir el cuerpo.
+ * - La descarga de contenido (A7, MD-4, guardian C-1…C-5) usa un `AbortController` POR INTENTO y su
+ *   propio plazo de cabeceras (`contentLimits.headersTimeoutMs`); un timeout de cabeceras NO se
+ *   reintenta (solo 429/5xx o error de conexión sin respuesta). El controlador del intento ganador sigue
+ *   vivo durante el cuerpo, vigilado por `IdleTimeoutStream` (inactividad de documents sin contar la
+ *   contrapresión del navegador, y techo total que sí la cuenta); el cierre de la vigilancia, por
+ *   plazo, error, corte del navegador o final normal, aborta ese controlador (socket hacia documents
+ *   liberado).
  * - La subida de evidencia es UN SOLO intento y sin `withTransientRetry` (C7): el stream del usuario no
  *   se puede repetir. Su plazo (`uploadTimeoutMs`) cubre el envío completo del cuerpo. Un contador corta
  *   el reenvío al superar el techo técnico de 25 MB (el límite del tenant lo aplica documents).
- * - El contenido se devuelve como stream (`Readable.fromWeb`), sin bufferizar.
+ * - El contenido se devuelve como stream (`Readable.fromWeb` + vigilancia), sin bufferizar.
  *
  * La clave NUNCA se escribe en logs ni errores.
  */
@@ -52,7 +59,13 @@ import type { ErrorKey } from "../../errors/error-catalog";
 import { childLogger } from "../../logger/logger";
 import { rootLogger } from "../services/winston-logger";
 import {
+  type DocumentStreamAbortObserver,
+  type StreamTimeoutLimits,
+  watchDownloadBody,
+} from "./idle-timeout-stream";
+import {
   fetchOnce,
+  fetchStream,
   isRetryableStatus,
   safeJson,
   UpstreamError,
@@ -229,6 +242,17 @@ interface JsonCall<T> {
   readonly parse: (data: unknown, envelope: Json) => T;
 }
 
+/** Plazos de la descarga de contenido (A7): cabeceras, inactividad del cuerpo y techo total, en ms. */
+export interface DocumentContentLimits extends StreamTimeoutLimits {
+  readonly headersTimeoutMs: number;
+}
+
+/** Código de log de cada corte del cuerpo por plazo (sin cabeceras ni claves). */
+const STREAM_TIMEOUT_LOG_CODES = {
+  idle: "SELF_DOCUMENT_STREAM_IDLE",
+  deadline: "SELF_DOCUMENT_STREAM_DEADLINE",
+} as const;
+
 export class DocumentsClient implements IDocumentsClient {
   private readonly baseUrl: string;
 
@@ -238,6 +262,8 @@ export class DocumentsClient implements IDocumentsClient {
     private readonly uploadKey: string,
     private readonly timeoutMs: number,
     private readonly uploadTimeoutMs: number,
+    private readonly contentLimits: DocumentContentLimits,
+    private readonly streamAborts: DocumentStreamAbortObserver,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
   }
@@ -307,16 +333,24 @@ export class DocumentsClient implements IDocumentsClient {
       options.kind === undefined ? "" : `?kind=${encodeURIComponent(options.kind)}`;
     const url = `${this.baseUrl}${INTERNAL_PREFIX}/${encodeURIComponent(documentId)}/content${kindFilter}`;
     let response: Response;
+    // Controlador del intento que obtuvo el 200: sigue vivo durante el cuerpo (C-3).
+    let winner: AbortController | null = null;
     try {
       response = await withTransientRetry(rootLogger(), "documents:openContent", async () => {
-        const candidate = await fetchOnce({
-          url,
-          method: "GET",
-          // C7: documents comprueba que el documento es de ESTE empleado (404 si no).
-          headers: this.headers(this.readKey, caller.tenantId, caller.employeeId),
-          timeoutMs: this.timeoutMs,
-        });
+        // Uno POR INTENTO: abortar el de un intento fallido no afecta al siguiente.
+        const controller = new AbortController();
+        const candidate = await fetchStream(
+          {
+            url,
+            method: "GET",
+            // C7: documents comprueba que el documento es de ESTE empleado (404 si no).
+            headers: this.headers(this.readKey, caller.tenantId, caller.employeeId),
+            timeoutMs: this.contentLimits.headersTimeoutMs,
+          },
+          controller,
+        );
         if (candidate.status === 200) {
+          winner = controller;
           return candidate;
         }
         await discardBody(candidate);
@@ -337,11 +371,15 @@ export class DocumentsClient implements IDocumentsClient {
       }
       log.error("documents no pudo entregar el contenido del documento.", {
         status: error instanceof UpstreamError ? error.status : undefined,
+        reason: error instanceof UpstreamError ? error.message : undefined,
       });
       throw fail("SELF_UPSTREAM_UNAVAILABLE");
     }
 
-    if (response.body === null) {
+    // `withTransientRetry` solo devuelve el 200, que siempre fija `winner`.
+    const controller = winner as AbortController | null;
+    if (response.body === null || controller === null) {
+      controller?.abort();
       log.error("documents respondió 200 sin cuerpo.", { status: 200 });
       throw fail("SELF_UPSTREAM_UNAVAILABLE");
     }
@@ -353,10 +391,51 @@ export class DocumentsClient implements IDocumentsClient {
       }
     }
     return {
-      stream: Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>),
+      stream: this.watchBody(
+        Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>),
+        controller,
+        documentId,
+      ),
       contentLength: parseContentLength(response.headers.get("content-length")),
       headers,
     };
+  }
+
+  /**
+   * Vigilancia del cuerpo (C-2, C-4): inactividad y techo total. Al vencer, el stream falla con 503
+   * `SSVSLF0002` (si aún no salieron las cabeceras al navegador, Fastify lo responde; si ya salieron,
+   * corta la conexión). Log y métrica sin cabeceras ni claves: solo `documentId` y bytes servidos.
+   */
+  private watchBody(body: Readable, controller: AbortController, documentId: string): Readable {
+    return watchDownloadBody(body, {
+      limits: { idleMs: this.contentLimits.idleMs, maxDurationMs: this.contentLimits.maxDurationMs },
+      controller,
+      timeoutError: () => fail("SELF_UPSTREAM_UNAVAILABLE"),
+      onAbort: (reason, bytesServed) => {
+        this.streamAborts.recordAbort(reason);
+        if (reason === "client_closed") {
+          log.info("El cliente cortó la descarga; se cierra el stream desde documents.", {
+            code: "SELF_DOCUMENT_STREAM_CLIENT_CLOSED",
+            documentId,
+            bytesServed,
+          });
+          return;
+        }
+        log.warn("Descarga desde documents cortada por plazo vencido.", {
+          code: STREAM_TIMEOUT_LOG_CODES[reason],
+          documentId,
+          bytesServed,
+        });
+      },
+      onUpstreamError: (error, bytesServed) => {
+        log.warn("documents cortó la descarga a mitad del cuerpo.", {
+          code: "SELF_DOCUMENT_STREAM_UPSTREAM_FAILED",
+          documentId,
+          bytesServed,
+          reason: error.message,
+        });
+      },
+    });
   }
 
   async listEmployeeDocuments(

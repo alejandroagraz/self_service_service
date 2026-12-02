@@ -27,7 +27,7 @@ import type { Redis } from "ioredis";
 
 import { corsOrigins, env } from "../../config/env";
 import { loadHttpSecrets } from "../../config/http-secrets";
-import { registerIdentityClient, registerOutboundClients } from "../../container";
+import { container, registerIdentityClient, registerOutboundClients, TOKENS } from "../../container";
 import { childLogger } from "../../logger/logger";
 import { contextLogger } from "../services/winston-logger";
 import { registerDocumentsPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/documents-portal.routes";
@@ -36,7 +36,7 @@ import { registerSelfPortalRoutes } from "../../../modules/self-portal/infrastru
 import { registerAuthentication } from "./middlewares/authentication.middleware";
 import { registerOpenapi, registerOpenapiDocumentRoute } from "./openapi/openapi";
 import { frameworkErrorHandler, registerErrorHandler } from "./error-handler";
-import { HttpMetrics, METRICS_ROUTE } from "./metrics";
+import { type DocumentStreamMetrics, HttpMetrics, METRICS_ROUTE } from "./metrics";
 import { rateLimitErrorResponse } from "./middlewares/rate-limit/ip-rate-limit";
 import { ipRateLimitKey } from "./middlewares/rate-limit/rate-limit-keys";
 import { createRateLimitStore } from "./middlewares/rate-limit/rate-limit-store";
@@ -87,7 +87,11 @@ export interface HttpAppOptions {
  * contenedor (lo hace `buildHttpServer`). Exige que el contenedor ya tenga los clientes.
  */
 export const buildHttpApp = async (options: HttpAppOptions = {}): Promise<FastifyInstance> => {
-  const metrics = new HttpMetrics();
+  // Los cortes de las descargas de documents (A7) los cuenta el cliente, registrado antes que el
+  // servidor; su contador se expone en este mismo registro.
+  const metrics = new HttpMetrics([
+    container.resolve<DocumentStreamMetrics>(TOKENS.DocumentStreamMetrics),
+  ]);
 
   const app = Fastify({
     logger: false,

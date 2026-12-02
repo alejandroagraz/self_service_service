@@ -44,6 +44,7 @@ import type { IClock } from "../../src/shared/domain/services/clock.interface";
 import { AbsencesClient } from "../../src/shared/infrastructure/http/absences-client";
 import { DocumentsClient } from "../../src/shared/infrastructure/http/documents-client";
 import { IdentityClient } from "../../src/shared/infrastructure/http/identity-client";
+import { DocumentStreamMetrics } from "../../src/shared/infrastructure/http/metrics";
 import { OvertimeClient } from "../../src/shared/infrastructure/http/overtime-client";
 import { PayrollClient } from "../../src/shared/infrastructure/http/payroll-client";
 import { PeopleClient } from "../../src/shared/infrastructure/http/people-client";
@@ -66,6 +67,8 @@ export const TEST_TIME_WRITE_KEY = "test-write-key-not-a-secret";
 export const TEST_DOCUMENTS_UPLOAD_KEY = "test-documents-upload-key-not-a-secret";
 const UPSTREAM_TIMEOUT_MS = 2_000;
 const UPLOAD_TIMEOUT_MS = 10_000;
+/** Plazos de la descarga de contenido (A7) holgados: estos tests no ejercitan los cortes. */
+const DOCUMENT_CONTENT_LIMITS = { headersTimeoutMs: 2_000, idleMs: 10_000, maxDurationMs: 30_000 };
 
 // ───────────────────────────── Reloj manual ─────────────────────────────
 
@@ -793,6 +796,8 @@ export const buildHarness = async (): Promise<Harness> => {
     TOKENS.OvertimeClient,
     new OvertimeClient(baseUrl, key, TEST_TIME_WRITE_KEY, UPSTREAM_TIMEOUT_MS),
   );
+  const documentStreamMetrics = new DocumentStreamMetrics();
+  container.registerInstance(TOKENS.DocumentStreamMetrics, documentStreamMetrics);
   container.registerInstance(
     TOKENS.DocumentsClient,
     new DocumentsClient(
@@ -801,6 +806,8 @@ export const buildHarness = async (): Promise<Harness> => {
       TEST_DOCUMENTS_UPLOAD_KEY,
       UPSTREAM_TIMEOUT_MS,
       UPLOAD_TIMEOUT_MS,
+      DOCUMENT_CONTENT_LIMITS,
+      documentStreamMetrics,
     ),
   );
 

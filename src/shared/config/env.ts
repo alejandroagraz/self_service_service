@@ -180,6 +180,26 @@ export const env = cleanEnv(withEmptyAsUnset(process.env), {
     1_000,
     "Es el plazo total de la subida en stream de una evidencia a documents en MILISEGUNDOS.",
   )({ default: 165_000 }),
+  // Descarga en stream del contenido de un documento (A7, MD-4, guardian C-1…C-5). Traefik NO corta
+  // respuestas lentas (solo fija `readTimeout`, que es de la lectura de la PETICIÓN; no hay
+  // `writeTimeout`): el techo de una descarga lo pone el BFF. Cadena: Traefik (sin plazo de respuesta)
+  // · BFF `DOCUMENTS_STREAM_MAX_DURATION_MS` 165 s · documents 150 s (`requestTimeout`, recepción).
+  //   - Plazo hasta recibir las CABECERAS de documents: `STORAGE_OP_TIMEOUT_MS` de documents (60 s)
+  //     + 15 s de margen. Vencido, NO se reintenta (documents puede seguir descifrando).
+  DOCUMENTS_CONTENT_HEADERS_TIMEOUT_MS: strictIntAtLeast(
+    1_000,
+    "Es el plazo hasta recibir las cabeceras de la descarga de un documento en MILISEGUNDOS.",
+  )({ default: 75_000 }),
+  //   - Inactividad máxima de documents a mitad del cuerpo; la contrapresión del navegador no cuenta.
+  DOCUMENTS_STREAM_IDLE_TIMEOUT_MS: strictIntAtLeast(
+    1_000,
+    "Es la inactividad máxima del cuerpo de una descarga desde documents en MILISEGUNDOS.",
+  )({ default: 30_000 }),
+  //   - Techo total del cuerpo desde su inicio; SÍ cuenta la contrapresión (navegador lento).
+  DOCUMENTS_STREAM_MAX_DURATION_MS: strictIntAtLeast(
+    1_000,
+    "Es la duración máxima del cuerpo de una descarga desde documents en MILISEGUNDOS.",
+  )({ default: 165_000 }),
 
   // ===== Rate limiting global (rulebook §10.1) =====
   GLOBAL_RATE_LIMIT_MAX: rateLimitMax({ default: 300 }),

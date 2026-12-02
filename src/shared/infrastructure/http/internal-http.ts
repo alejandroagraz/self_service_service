@@ -75,6 +75,51 @@ export const fetchOnce = async (request: OutboundRequest): Promise<Response> => 
 };
 
 /**
+ * Variante de `fetchOnce` para respuestas cuyo CUERPO se consume después, en stream (A7, MD-4,
+ * guardian C-3/C-5). Diferencias:
+ *
+ *   - El `AbortController` lo aporta el llamador (uno POR INTENTO) y **sigue vivo** tras las
+ *     cabeceras: abortarlo después corta el cuerpo y cierra el socket hacia el hermano. El plazo
+ *     `timeoutMs` cubre SOLO la espera de las cabeceras (su temporizador se limpia al llegar).
+ *   - Un timeout de cabeceras **no es reintentable** (`retryable:false`): el hermano puede seguir
+ *     trabajando en la petición abandonada (p. ej. descifrando el documento) y repetirla duplicaría
+ *     la carga. Un error de red sin respuesta (ECONNREFUSED, ECONNRESET antes de las cabeceras) sí lo es.
+ *
+ * `fetchOnce` no cambia: sus usuarios siguen con su controlador propio limpiado al llegar las cabeceras.
+ */
+export const fetchStream = async (
+  request: OutboundRequest,
+  controller: AbortController,
+): Promise<Response> => {
+  let headersTimedOut = false;
+  const timer = setTimeout(() => {
+    headersTimedOut = true;
+    controller.abort();
+  }, request.timeoutMs);
+  try {
+    return await fetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (headersTimedOut) {
+      throw new UpstreamError(
+        `sin cabeceras de ${request.url} en ${String(request.timeoutMs)} ms (no se reintenta).`,
+        false,
+      );
+    }
+    throw new UpstreamError(
+      `error de red hacia ${request.url}: ${error instanceof Error ? error.message : String(error)}`,
+      true,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
  * Reintento interno acotado SOLO para fallos transitorios; un fallo de contrato (`retryable:false`)
  * se propaga en el acto. Agotados los intentos, relanza el último error transitorio.
  */

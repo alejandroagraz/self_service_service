@@ -83,7 +83,16 @@ beforeEach(() => {
   receivedBytes = 0;
 });
 
-const client = () => new DocumentsClient(baseUrl, "read-key", "upload-key", 2_000, 10_000);
+const client = () =>
+  new DocumentsClient(
+    baseUrl,
+    "read-key",
+    "upload-key",
+    2_000,
+    10_000,
+    { headersTimeoutMs: 2_000, idleMs: 10_000, maxDurationMs: 30_000 },
+    { recordAbort: () => undefined },
+  );
 const caller = { tenantId: randomUUID(), employeeId: randomUUID() };
 
 const codeOf = async (promise: Promise<unknown>): Promise<string> => {

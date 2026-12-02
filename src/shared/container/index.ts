@@ -17,6 +17,7 @@ import { createRedisClient } from "../infrastructure/cache/redis-client";
 import { AbsencesClient } from "../infrastructure/http/absences-client";
 import { DocumentsClient } from "../infrastructure/http/documents-client";
 import { IdentityClient } from "../infrastructure/http/identity-client";
+import { DocumentStreamMetrics } from "../infrastructure/http/metrics";
 import { OvertimeClient } from "../infrastructure/http/overtime-client";
 import { PayrollClient } from "../infrastructure/http/payroll-client";
 import { PeopleClient } from "../infrastructure/http/people-client";
@@ -72,7 +73,9 @@ export const registerIdentityClient = (
  * `OvertimeClient` (horas extra excepcionales, Lote 4.4B2) reutiliza esa misma pareja con la misma
  * regla (lecturas con la de lectura, las dos escrituras con la de escritura). `DocumentsClient` (Lote
  * 4.5A, C7) lleva también DOS: lectura (contenido, bóveda, política) y escritura (evidencias). Todos comparten el timeout de
- * upstream (en `documents`, hasta recibir las cabeceras: el cuerpo fluye en stream).
+ * upstream salvo la descarga de contenido de `documents` (A7, MD-4): plazo de cabeceras propio
+ * (`DOCUMENTS_CONTENT_HEADERS_TIMEOUT_MS`) y vigilancia del cuerpo en stream (inactividad y techo total,
+ * `DOCUMENTS_STREAM_*`), con sus cortes contados en `DocumentStreamMetrics`.
  *
  * `PeopleInternalClient` es el canal trusted-service hacia people (`/api/v1/people/internal/*`:
  * celebraciones y estado del equipo). El proceso fusionado `people` sirve los tres dominios
@@ -121,6 +124,8 @@ export const registerOutboundClients = (secrets: HttpSecrets): void => {
       env.UPSTREAM_TIMEOUT_MS,
     ),
   );
+  const documentStreamMetrics = new DocumentStreamMetrics();
+  container.registerInstance(TOKENS.DocumentStreamMetrics, documentStreamMetrics);
   container.registerInstance(
     TOKENS.DocumentsClient,
     new DocumentsClient(
@@ -129,6 +134,12 @@ export const registerOutboundClients = (secrets: HttpSecrets): void => {
       secrets.documentsUploadKey,
       env.UPSTREAM_TIMEOUT_MS,
       env.DOCUMENTS_UPLOAD_TIMEOUT_MS,
+      {
+        headersTimeoutMs: env.DOCUMENTS_CONTENT_HEADERS_TIMEOUT_MS,
+        idleMs: env.DOCUMENTS_STREAM_IDLE_TIMEOUT_MS,
+        maxDurationMs: env.DOCUMENTS_STREAM_MAX_DURATION_MS,
+      },
+      documentStreamMetrics,
     ),
   );
 };

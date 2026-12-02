@@ -10,9 +10,19 @@
  *
  * Todo se mide en un único `onResponse` (`server.ts`), de modo que cuentan también las respuestas
  * que producen los hooks (401/403 de autenticación, 429 de los limitadores).
+ *
+ * Excepción: los cortes del cuerpo de una descarga reenviada desde documents (A7) ocurren DESPUÉS de
+ * responder las cabeceras, fuera de `onResponse`. Los cuenta el cliente de documents a través de
+ * `DocumentStreamMetrics`, que el contenedor crea una sola vez y `buildHttpApp` añade a este registro.
  */
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { collectDefaultMetrics, Counter, Histogram, Registry } from "prom-client";
+
+import {
+  DOCUMENT_STREAM_ABORT_REASONS,
+  type DocumentStreamAbortObserver,
+  type DocumentStreamAbortReason,
+} from "./idle-timeout-stream";
 
 export const METRICS_ROUTE = "/metrics";
 
@@ -36,8 +46,11 @@ export class HttpMetrics {
     registers: [this.registry],
   });
 
-  constructor() {
+  constructor(extraMetrics: readonly ExtraMetrics[] = []) {
     collectDefaultMetrics({ register: this.registry });
+    for (const extra of extraMetrics) {
+      extra.registerIn(this.registry);
+    }
   }
 
   /**
@@ -54,5 +67,41 @@ export class HttpMetrics {
     const seconds = reply.elapsedTime / 1000;
     this.httpRequests.labels(request.method, route, String(reply.statusCode)).inc();
     this.httpDuration.labels(request.method, route).observe(seconds);
+  }
+}
+
+/** Métricas que viven fuera del servidor HTTP (las crea el contenedor) y se exponen en su registro. */
+export interface ExtraMetrics {
+  registerIn(registry: Registry): void;
+}
+
+/**
+ * Cortes del cuerpo de una descarga reenviada desde documents (A7, MD-4): `reason` es un conjunto
+ * cerrado (`idle`, `deadline`, `client_closed`). Ni documento, ni tenant, ni empleado.
+ *
+ * El contador no se ata a ningún registro al crearse (`registers: []`): `HttpMetrics` lo añade al suyo
+ * (`registerIn`), de modo que el cliente de documents —construido antes que el servidor— lo comparte.
+ */
+export class DocumentStreamMetrics implements DocumentStreamAbortObserver, ExtraMetrics {
+  private readonly aborts = new Counter({
+    name: "self_service_document_stream_aborts_total",
+    help: "Descargas reenviadas desde documents cortadas antes de terminar, por motivo.",
+    labelNames: ["reason"] as const,
+    registers: [],
+  });
+
+  constructor() {
+    // Series a 0 desde el arranque: una alerta por `increase()` ve el primer corte.
+    for (const reason of DOCUMENT_STREAM_ABORT_REASONS) {
+      this.aborts.labels(reason).inc(0);
+    }
+  }
+
+  recordAbort(reason: DocumentStreamAbortReason): void {
+    this.aborts.labels(reason).inc();
+  }
+
+  registerIn(registry: Registry): void {
+    registry.registerMetric(this.aborts);
   }
 }
