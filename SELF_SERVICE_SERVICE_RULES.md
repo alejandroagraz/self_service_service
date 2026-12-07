@@ -33,6 +33,8 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | POST | `/api/v1/self-service/me/evidence` | `self_service:punch` | people + documents (`evidence`, escritura, stream) |
 | GET | `/api/v1/self-service/me/overtime-requests/:id/evidence/:documentId` | `self_service:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/team/overtime-exceptions/:id/evidence/:documentId` | `team:read` | people + time (`evidence-access`) + documents |
+| GET | `/api/v1/self-service/me/enps` | `self_service:read` | people + talent (`enps/pending`, lectura) |
+| POST | `/api/v1/self-service/me/enps/:campaignId` | `self_service:punch` | people + talent (`enps/campaigns/:id/responses`, escritura) |
 
 Ruta de red interna (sin autenticación, como `/metrics`; **Traefik debe excluirla** porque cuelga del
 prefijo público): `GET /api/v1/self-service/docs/openapi.json`, el OpenAPI publicado (DEC-16 = A).
@@ -55,7 +57,7 @@ people** (único dueño del vínculo `userId↔empleado`) antes de consultar a l
    secreto `people_internal_write_key_self_service`); el GET (`current`), la de lectura de time. Las
    dos claves deben ser distintas (fail-fast).
 
-Las siete claves (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents) se leen de Docker secrets al construir
+Las nueve claves (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
 el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se escriben en logs.
 
 ## Resiliencia de la composición
@@ -145,6 +147,24 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
   → 403 `SSVOVT0010`; resto → 503. Documento ajeno/inexistente en documents → 404 `SSVDOC0001`.
 - Limitadores por usuario (`createRateLimit`, además del global por IP): 20 subidas/min y 60
   descargas/min.
+
+## Encuestas eNPS anónimas (GAP-048, Lote 4.6B, contrato `lote-4.6-paso0-contratos.md` B5/B8)
+
+- `TalentClient` (`shared/infrastructure/http/talent-client.ts`) con DOS claves per-caller distintas
+  (fail-fast si coinciden): lectura `TALENT_INTERNAL_READ_KEY_FILE` (`/run/secrets/talent_internal_key_self_service`,
+  `enps/pending`) y escritura `TALENT_INTERNAL_WRITE_KEY_FILE` (`/run/secrets/talent_internal_write_key_self_service`,
+  `enps/campaigns/:id/responses`). URL `TALENT_INTERNAL_URL` (`http://talent-api:3010`).
+- Cabeceras `x-service-name: self-service`, `x-internal-api-key`, `x-tenant-id` y **`x-employee-id`**: el
+  empleado (resuelto por people) viaja SOLO en cabecera, nunca en la URL ni en la query (C-69).
+- `pending` reintenta ante fallo transitorio; 404 `TALENP0006` (empleado no `ACTIVE`) → `{ campaigns: [] }`.
+- `responses`: UN solo `fetch`, sin `withTransientRetry` (C-73); timeout/red/5xx → 503 `SSVSLF0002`.
+  Mapeo por par exacto (status, código de talent): 409 `TALENP0005` → `SSVENP0001` («Ya respondiste esta
+  encuesta.»), 404 `TALENP0001`/`TALENP0006` → `SSVENP0002`, 422 `TALENP0004` → `SSVENP0003`; resto (401
+  `TALSVC0001`, 422 `TALCOM0001`, 400 `TALCOM0008`, 5xx…) → 503.
+- DTO: `score` entero 0–10; `comment` opcional, recortado, vacío/null = sin comentario, ≤ 500. Mensajes de
+  validación fijos (no repiten el valor).
+- Anonimato (D-5, C-69): ningún log, `details`, evento ni métrica lleva el `employeeId`, el `score` ni el
+  `comment`; el log `request` solo lleva método, URL, estado y duración. Lo vigila `tests/http/my-enps.test.ts`.
 
 ## OpenAPI (DEC-16 = A, modo transitorio)
 

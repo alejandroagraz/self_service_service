@@ -30,6 +30,7 @@ import { loadHttpSecrets } from "../../config/http-secrets";
 import { container, registerIdentityClient, registerOutboundClients, TOKENS } from "../../container";
 import { childLogger } from "../../logger/logger";
 import { contextLogger } from "../services/winston-logger";
+import { registerEnpsPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/enps-portal.routes";
 import { registerDocumentsPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/documents-portal.routes";
 import { registerOvertimePortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/overtime-portal.routes";
 import { registerSelfPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/self-portal.routes";
@@ -160,6 +161,7 @@ export const buildHttpApp = async (options: HttpAppOptions = {}): Promise<Fastif
       registerSelfPortalRoutes(scope);
       registerOvertimePortalRoutes(scope);
       registerDocumentsPortalRoutes(scope);
+      registerEnpsPortalRoutes(scope);
       registerOpenapiDocumentRoute(scope, openapi);
     },
     { prefix: API_PREFIX },

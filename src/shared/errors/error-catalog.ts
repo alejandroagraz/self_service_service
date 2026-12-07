@@ -254,6 +254,28 @@ export const ERRORS = define({
     statusCode: 415,
   },
 
+  // ===== ENP — encuestas eNPS anónimas (GAP-048, Lote 4.6B; autoridad: talent) =====
+  // Anonimato (D-5, C-69): ninguno lleva `details`; nunca se cita el empleado, la puntuación ni el
+  // comentario. talent respondió 409: la participación del empleado en esa campaña ya existe.
+  ENPS_ALREADY_RESPONDED: {
+    code: "SSVENP0001",
+    message: "Ya respondiste esta encuesta.",
+    statusCode: 409,
+  },
+  // talent respondió 404: la campaña no existe en el tenant o el empleado no está ACTIVE en su
+  // read-model. No se distinguen (sin oráculo).
+  ENPS_CAMPAIGN_NOT_FOUND: {
+    code: "SSVENP0002",
+    message: "La encuesta no existe o no está disponible para ti.",
+    statusCode: 404,
+  },
+  // talent respondió 422: la campaña no está abierta o hoy (VET) queda fuera de su ventana.
+  ENPS_CAMPAIGN_NOT_OPEN: {
+    code: "SSVENP0003",
+    message: "La encuesta no admite respuestas: no está abierta o está fuera de plazo.",
+    statusCode: 422,
+  },
+
   // ===== CGR — celebration greetings (felicitaciones sociales del portal, por tenant) =====
   CELEBRATION_GREETING_INVALID: {
     code: "SSVCGR0001",

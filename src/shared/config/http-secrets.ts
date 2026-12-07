@@ -1,7 +1,7 @@
 /**
  * Secretos del rol HTTP (rulebook §10.4, §13).
  *
- * `self_service` es un BFF: su rol HTTP necesita SIETE materiales, todos de 43 chars base64url:
+ * `self_service` es un BFF: su rol HTTP necesita NUEVE materiales, todos de 43 chars base64url:
  *   - `internalApiKey` — clave interna de servicio (decisión D1). Función OUTBOUND: self_service se
  *     identifica ante `identity` al validar el token de un usuario.
  *   - `payrollReadKey` / `absencesReadKey` / `timeReadKey` — claves PER-PAIR de lectura SALIENTE
@@ -17,6 +17,9 @@
  *   - `timeWriteKey` — clave per-caller de ESCRITURA de self_service ante people/time (Lote 4.4B1,
  *     guardian C12): solo en los POST de `work-sessions` (marcación y respuesta al aviso). Debe ser
  *     DISTINTA de `timeReadKey`: si coincidieran, el catálogo de escritura no separaría nada.
+ *   - `talentReadKey` / `talentWriteKey` — claves per-caller de self_service ante talent (GAP-048, Lote
+ *     4.6B, contrato B5): LECTURA para `enps/pending` y ESCRITURA para `enps/campaigns/:id/responses`.
+ *     Deben ser DISTINTAS (dos superficies, dos claves).
  *
  * Todos llegan como Docker secrets, montados **solo** en el contenedor HTTP de self_service; `env.ts`
  * solo conoce sus rutas (`*_FILE`). Se leen una vez, al construir el servidor HTTP (`buildHttpServer`),
@@ -39,6 +42,8 @@ export interface HttpSecrets {
   readonly documentsReadKey: string;
   readonly timeWriteKey: string;
   readonly documentsUploadKey: string;
+  readonly talentReadKey: string;
+  readonly talentWriteKey: string;
 }
 
 /** Lee y valida una clave de 43 chars base64url; el error NO cita el valor, solo la regla. */
@@ -76,6 +81,11 @@ export const loadHttpSecrets = (): HttpSecrets => {
       "DOCUMENTS_UPLOAD_KEY_SELF_SERVICE_FILE",
       env.DOCUMENTS_UPLOAD_KEY_SELF_SERVICE_FILE,
     ),
+    talentReadKey: readServiceKey("TALENT_INTERNAL_READ_KEY_FILE", env.TALENT_INTERNAL_READ_KEY_FILE),
+    talentWriteKey: readServiceKey(
+      "TALENT_INTERNAL_WRITE_KEY_FILE",
+      env.TALENT_INTERNAL_WRITE_KEY_FILE,
+    ),
   };
   if (secrets.timeWriteKey === secrets.timeReadKey) {
     // Sin citar ningún valor: solo la regla incumplida (C12, catálogo de escritura separado).
@@ -90,6 +100,13 @@ export const loadHttpSecrets = (): HttpSecrets => {
       "DOCUMENTS_UPLOAD_KEY_SELF_SERVICE_FILE: la clave de escritura hacia documents coincide con la " +
         "de lectura (DOCUMENTS_INTERNAL_KEY_SELF_SERVICE_FILE). Deben ser secretos distintos " +
         "(platform-secrets.sh).",
+    );
+  }
+  if (secrets.talentWriteKey === secrets.talentReadKey) {
+    // Sin citar ningún valor (B5: dos superficies del canal eNPS, dos claves).
+    throw new Error(
+      "TALENT_INTERNAL_WRITE_KEY_FILE: la clave de escritura hacia talent coincide con la de lectura " +
+        "(TALENT_INTERNAL_READ_KEY_FILE). Deben ser secretos distintos (platform-secrets.sh).",
     );
   }
   return secrets;

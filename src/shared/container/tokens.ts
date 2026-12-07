@@ -38,6 +38,9 @@ export const TOKENS = {
   // Confianza ante documents: PDF de un recibo propio (GAP-012) y, desde el Lote 4.5A, bóveda propia,
   // política de subida, evidencias (subida/verificación con clave de escritura) y su descarga.
   DocumentsClient: Symbol.for("IDocumentsClient"),
+  // Encuestas eNPS de talent (GAP-048, Lote 4.6B): `pending` con clave de lectura y `responses` con la
+  // de escritura; el empleado viaja en `x-employee-id` (C-69).
+  EnpsClient: Symbol.for("IEnpsClient"),
   // Contador de cortes del cuerpo de las descargas de documents (A7, MD-4). Lo comparten el
   // `DocumentsClient` (que cuenta) y `buildHttpApp` (que lo expone en `/metrics`).
   DocumentStreamMetrics: Symbol.for("DocumentStreamMetrics"),

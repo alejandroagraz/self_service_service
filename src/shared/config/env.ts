@@ -2,7 +2,7 @@
  * Validación fail-fast de variables de entorno (envalid) de `self_service_service`.
  *
  * `self_service` es un BFF/agregador: compone la vista de autoservicio del empleado leyendo a sus
- * hermanos (people, payroll, absences, time, documents) y persiste únicamente sus marcaciones de reloj
+ * hermanos (people, payroll, absences, time, documents, talent) y persiste únicamente sus marcaciones de reloj
  * (`clock_punches`).
  *
  * Compose traduce `POSTGRES_SELF_SERVICE_*`/`RABBITMQ_SELF_SERVICE_*` del `.env` raíz a
@@ -201,6 +201,17 @@ export const env = cleanEnv(withEmptyAsUnset(process.env), {
     "Es la duración máxima del cuerpo de una descarga desde documents en MILISEGUNDOS.",
   )({ default: 165_000 }),
 
+  // talent: canal interno de las encuestas eNPS (GAP-048, Lote 4.6B, contrato B5/C-69/C-73). Dos
+  // claves per-caller distintas: LECTURA (`enps/pending`) y ESCRITURA (`enps/campaigns/:id/responses`).
+  // Infra monta `talent_internal_key_self_service` y `talent_internal_write_key_self_service`.
+  TALENT_INTERNAL_URL: str({ default: "http://talent-api:3010" }),
+  TALENT_INTERNAL_READ_KEY_FILE: str({
+    default: "/run/secrets/talent_internal_key_self_service",
+  }),
+  TALENT_INTERNAL_WRITE_KEY_FILE: str({
+    default: "/run/secrets/talent_internal_write_key_self_service",
+  }),
+
   // ===== Rate limiting global (rulebook §10.1) =====
   GLOBAL_RATE_LIMIT_MAX: rateLimitMax({ default: 300 }),
   GLOBAL_RATE_LIMIT_WINDOW_MS: rateLimitWindowMs({ default: 60_000 }),
@@ -241,6 +252,8 @@ assertSecretsNotInEnvironment([
   "TIME_INTERNAL_WRITE_KEY",
   "DOCUMENTS_INTERNAL_KEY_SELF_SERVICE",
   "DOCUMENTS_UPLOAD_KEY_SELF_SERVICE",
+  "TALENT_INTERNAL_READ_KEY",
+  "TALENT_INTERNAL_WRITE_KEY",
   "POSTGRES_MIGRATOR_PASSWORD",
 ]);
 

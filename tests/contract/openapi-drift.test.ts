@@ -13,6 +13,8 @@
  *     `clock-punch` y `shift-overruns/:sessionId/answer` tienen la forma documentada;
  *   - las respuestas reales de las cinco rutas de horas extra excepcionales (Lote 4.4B2) tienen la
  *     forma documentada (201 en el alta, `meta` paginada en los listados);
+ *   - Lote 4.6B: las respuestas reales de `GET /me/enps` y `POST /me/enps/:campaignId` tienen la forma
+ *     documentada y el documento declara los códigos `SSVENP*`;
  *   - regresión: con el validador de Fastify desactivado, un cuerpo inválido sigue dando 422.
  */
 import { after, before, test } from "node:test";
@@ -513,6 +515,53 @@ test("Lote 4.5A: las respuestas reales de la bóveda, la política y la subida d
     "image/webp",
   ]);
   assert.deepEqual(content["application/pdf"].schema, { type: "string", format: "binary" });
+});
+
+test("Lote 4.6B: las respuestas reales de las encuestas eNPS tienen la forma documentada y los códigos SSVENP", async () => {
+  const campaignId = randomUUID();
+  h.upstream.talent.pending = okData({
+    campaigns: [
+      { id: campaignId, title: "Clima Q4", startsOn: "2026-12-01", endsOn: "2026-12-15" },
+    ],
+  });
+  h.upstream.talent.responses = createdData({});
+  const auth = { authorization: `Bearer ${TOKEN}` };
+
+  const pending = await h.app.inject({ method: "GET", url: `${API}/me/enps`, headers: auth });
+  assert.equal(pending.statusCode, 200);
+  assertShape(pending.json(), okSchemaOf("GET", `${API}/me/enps`), "me/enps");
+
+  const submitted = await h.app.inject({
+    method: "POST",
+    url: `${API}/me/enps/${campaignId}`,
+    headers: { ...auth, "content-type": "application/json" },
+    payload: { score: 9, comment: "Bien" },
+  });
+  assert.equal(submitted.statusCode, 201);
+  assertShape(
+    submitted.json(),
+    okSchemaOf("POST", `${API}/me/enps/:campaignId`, "201"),
+    "me/enps/:campaignId",
+  );
+
+  const document = (
+    await h.app.inject({ method: "GET", url: `${API}/docs/openapi.json` })
+  ).json() as { paths: Record<string, Record<string, Json>> };
+  const codesOf = (operation: Json, status: string): unknown =>
+    (
+      (
+        (
+          (((operation.responses as Json)[status] as Json).content as Json)[
+            "application/json"
+          ] as Json
+        ).schema as Json
+      ).properties as Json
+    ).code;
+  const submit = document.paths[`${API}/me/enps/{campaignId}`]?.post as Json;
+  assert.deepEqual((codesOf(submit, "409") as Json).enum, ["SSVENP0001"]);
+  assert.deepEqual((codesOf(submit, "404") as Json).enum, ["SSVSLF0001", "SSVENP0002"]);
+  assert.deepEqual((codesOf(submit, "422") as Json).enum, ["SSVCOM0001", "SSVENP0003"]);
+  assert.deepEqual((codesOf(submit, "503") as Json).enum, ["SSVCOM0013", "SSVSLF0002"]);
 });
 
 test("regresión: con el validador de Fastify desactivado, un cuerpo inválido da 422 (no 400)", async () => {

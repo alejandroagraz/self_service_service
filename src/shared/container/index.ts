@@ -19,6 +19,7 @@ import { DocumentsClient } from "../infrastructure/http/documents-client";
 import { IdentityClient } from "../infrastructure/http/identity-client";
 import { DocumentStreamMetrics } from "../infrastructure/http/metrics";
 import { OvertimeClient } from "../infrastructure/http/overtime-client";
+import { TalentClient } from "../infrastructure/http/talent-client";
 import { PayrollClient } from "../infrastructure/http/payroll-client";
 import { PeopleClient } from "../infrastructure/http/people-client";
 import { PeopleInternalClient } from "../infrastructure/http/people-internal-client";
@@ -76,6 +77,9 @@ export const registerIdentityClient = (
  * upstream salvo la descarga de contenido de `documents` (A7, MD-4): plazo de cabeceras propio
  * (`DOCUMENTS_CONTENT_HEADERS_TIMEOUT_MS`) y vigilancia del cuerpo en stream (inactividad y techo total,
  * `DOCUMENTS_STREAM_*`), con sus cortes contados en `DocumentStreamMetrics`.
+ *
+ * `TalentClient` (encuestas eNPS, Lote 4.6B) lleva DOS claves per-caller ante talent: lectura
+ * (`enps/pending`) y escritura (`enps/campaigns/:id/responses`, un solo intento, C-73).
  *
  * `PeopleInternalClient` es el canal trusted-service hacia people (`/api/v1/people/internal/*`:
  * celebraciones y estado del equipo). El proceso fusionado `people` sirve los tres dominios
@@ -140,6 +144,15 @@ export const registerOutboundClients = (secrets: HttpSecrets): void => {
         maxDurationMs: env.DOCUMENTS_STREAM_MAX_DURATION_MS,
       },
       documentStreamMetrics,
+    ),
+  );
+  container.registerInstance(
+    TOKENS.EnpsClient,
+    new TalentClient(
+      env.TALENT_INTERNAL_URL,
+      secrets.talentReadKey,
+      secrets.talentWriteKey,
+      env.UPSTREAM_TIMEOUT_MS,
     ),
   );
 };

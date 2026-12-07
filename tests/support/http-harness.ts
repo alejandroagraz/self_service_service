@@ -9,7 +9,8 @@
  *     (`/payroll/internal/payslips`), de absences (`/absences/internal/leave-balance`,
  *     `employee-month-absences` y `employee-requests`) y de documents
  *     (`/documents/internal/:id/content` y, desde el Lote 4.5A, `evidence`, `evidence/verify`,
- *     `upload-policy` y `employees/:id/documents`; más `evidence-access` de people). Los clientes REALES (`IdentityClient`, `PeopleClient`,
+ *     `upload-policy` y `employees/:id/documents`; más `evidence-access` de people) y de talent
+ *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
  *     hablan por red, así que también se prueban su parseo y su mapeo de errores, sin depender de los
  *     servicios reales (que otros agentes están ampliando).
@@ -49,6 +50,7 @@ import { OvertimeClient } from "../../src/shared/infrastructure/http/overtime-cl
 import { PayrollClient } from "../../src/shared/infrastructure/http/payroll-client";
 import { PeopleClient } from "../../src/shared/infrastructure/http/people-client";
 import { PeopleInternalClient } from "../../src/shared/infrastructure/http/people-internal-client";
+import { TalentClient } from "../../src/shared/infrastructure/http/talent-client";
 import { buildHttpApp } from "../../src/shared/infrastructure/http/server";
 import { TimeClient } from "../../src/shared/infrastructure/http/time-client";
 import { WorkSessionClient } from "../../src/shared/infrastructure/http/work-session-client";
@@ -65,6 +67,9 @@ export const TEST_SERVICE_KEY = "test-key-not-a-secret";
 export const TEST_TIME_WRITE_KEY = "test-write-key-not-a-secret";
 /** Clave de relleno de ESCRITURA hacia documents (Lote 4.5A, C7), distinta de la de lectura. */
 export const TEST_DOCUMENTS_UPLOAD_KEY = "test-documents-upload-key-not-a-secret";
+/** Claves de relleno hacia talent (Lote 4.6B, B5): lectura (`pending`) y escritura (`responses`). */
+export const TEST_TALENT_READ_KEY = "test-talent-read-key-not-a-secret";
+export const TEST_TALENT_WRITE_KEY = "test-talent-write-key-not-a-secret";
 const UPSTREAM_TIMEOUT_MS = 2_000;
 const UPLOAD_TIMEOUT_MS = 10_000;
 /** Plazos de la descarga de contenido (A7) holgados: estos tests no ejercitan los cortes. */
@@ -334,6 +339,29 @@ export interface UpstreamState {
   /** Respuesta de people `GET /time/internal/overtime-requests/:id/evidence-access`. */
   evidenceAccess:
     UpstreamResponse | ((requestId: string, query: Record<string, string>) => UpstreamResponse);
+  /** Respuestas del canal eNPS de talent (Lote 4.6B); `delayMs` simula un talent lento (timeout). */
+  talent: {
+    pending: UpstreamResponse;
+    responses:
+      | DelayedUpstreamResponse
+      | ((campaignId: string, body: Record<string, unknown>) => DelayedUpstreamResponse);
+  };
+  /** Peticiones recibidas en el canal eNPS de talent (cabeceras de confianza, query y cuerpo crudo). */
+  talentCalls: TalentCall[];
+}
+
+export interface TalentCall {
+  readonly method: string;
+  readonly path: string;
+  readonly query: Readonly<Record<string, string>>;
+  readonly rawBody: string;
+  readonly tenantId: string | undefined;
+  readonly serviceName: string | undefined;
+  readonly apiKey: string | undefined;
+  readonly employeeId: string | undefined;
+  readonly actingUserId: string | undefined;
+  readonly authorization: string | undefined;
+  readonly contentType: string | undefined;
 }
 
 export interface DocumentsApiCall {
@@ -415,6 +443,8 @@ const OVERRUN_ANSWER_PATH = /^\/api\/v1\/time\/internal\/work-sessions\/([^/]+)\
 const EVIDENCE_ACCESS_PATH =
   /^\/api\/v1\/time\/internal\/overtime-requests\/([^/]+)\/evidence-access$/;
 const DOCUMENTS_INTERNAL = "/api/v1/documents/internal";
+const TALENT_PENDING_PATH = "/api/v1/talent/internal/enps/pending";
+const TALENT_RESPONSES_PATH = /^\/api\/v1\/talent\/internal\/enps\/campaigns\/([^/]+)\/responses$/;
 const EMPLOYEE_DOCUMENTS_PATH = /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/documents$/;
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
@@ -494,6 +524,58 @@ const handleDocumentsApi = (
     authorization: headerOf(req, "authorization"),
     body: rawBody,
   });
+  send(res, response.status, response.body);
+  return true;
+};
+
+/** Canal eNPS de talent (Lote 4.6B). `false` si la ruta no es suya. */
+const handleTalent = (
+  state: UpstreamState,
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  rawBody: string,
+): boolean => {
+  const responsesMatch = TALENT_RESPONSES_PATH.exec(url.pathname);
+  const isPending = req.method === "GET" && url.pathname === TALENT_PENDING_PATH;
+  const isResponses = req.method === "POST" && responsesMatch !== null;
+  if (!isPending && !isResponses) {
+    return false;
+  }
+  state.talentCalls.push({
+    method: req.method ?? "GET",
+    path: url.pathname,
+    query: Object.fromEntries(url.searchParams.entries()),
+    rawBody,
+    tenantId: headerOf(req, "x-tenant-id"),
+    serviceName: headerOf(req, "x-service-name"),
+    apiKey: headerOf(req, "x-internal-api-key"),
+    employeeId: headerOf(req, "x-employee-id"),
+    actingUserId: headerOf(req, "x-acting-user-id"),
+    authorization: headerOf(req, "authorization"),
+    contentType: headerOf(req, "content-type"),
+  });
+  let response: DelayedUpstreamResponse;
+  if (isPending) {
+    response = state.talent.pending;
+  } else {
+    const { responses } = state.talent;
+    response =
+      typeof responses === "function"
+        ? responses(decodeURIComponent(responsesMatch?.[1] ?? ""), parseBody(rawBody) ?? {})
+        : responses;
+  }
+  const { delayMs } = response;
+  if (delayMs !== undefined && delayMs > 0) {
+    const ready = response;
+    setTimeout(() => {
+      // El BFF pudo abortar por plazo: la conexión ya está cerrada y no hay a quién responder.
+      if (!res.destroyed && !res.writableEnded) {
+        send(res, ready.status, ready.body);
+      }
+    }, delayMs);
+    return true;
+  }
   send(res, response.status, response.body);
   return true;
 };
@@ -612,6 +694,9 @@ const handle = (
     apiKey: headerOf(req, "x-internal-api-key"),
   });
   if (handleDocumentsApi(state, req, res, url, rawBytes)) {
+    return;
+  }
+  if (handleTalent(state, req, res, url, rawBody)) {
     return;
   }
   if (isOvertimePath(url.pathname)) {
@@ -818,6 +903,8 @@ export const buildHarness = async (): Promise<Harness> => {
     },
     documentsApiCalls: [],
     evidenceAccess: UNAVAILABLE,
+    talent: { pending: UNAVAILABLE, responses: UNAVAILABLE },
+    talentCalls: [],
   };
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -884,6 +971,11 @@ export const buildHarness = async (): Promise<Harness> => {
       DOCUMENT_CONTENT_LIMITS,
       documentStreamMetrics,
     ),
+  );
+
+  container.registerInstance(
+    TOKENS.EnpsClient,
+    new TalentClient(baseUrl, TEST_TALENT_READ_KEY, TEST_TALENT_WRITE_KEY, UPSTREAM_TIMEOUT_MS),
   );
 
   const app = await buildHttpApp();
