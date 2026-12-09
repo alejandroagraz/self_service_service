@@ -5,6 +5,7 @@ import type { IClock } from "../../../../shared/domain/services/clock.interface"
 import type { IUnitOfWork } from "../../../../shared/domain/repositories/unit-of-work.interface";
 import { deriveClockState, type PunchFact } from "../../domain/services/clock-status";
 import { planOperationalDay } from "../../domain/services/operational-day";
+import { workedSecondsOf } from "../../domain/services/worked-time";
 import type { ClockStatusDto } from "../dtos/self-portal.dto";
 import type { IPeopleClient } from "../ports/people-client.port";
 import type { ActiveShiftDto, ITimeClient } from "../ports/time-client.port";
@@ -20,7 +21,8 @@ import type { IWorkSessionClient, WorkSessionDto } from "../ports/work-session-c
  *   - people/time, en paralelo y AMBAS PRIMARIAS (su caída → 503 `SSVSLF0002`, fail-closed):
  *     `work-sessions/current` (clave de lectura) y `active-shift` (clave de lectura).
  *   - clock_punches (propio, RLS): la última marcación propia, para `lastPunchAt` y para el `since`
- *     de la pausa o la reanudación (la pausa en sí, `ON_BREAK`, la decide `onBreak` de people).
+ *     de la pausa o la reanudación (la pausa en sí, `ON_BREAK`, la decide `onBreak` de people); y,
+ *     desde el Lote 5.2A-bis, las marcaciones de la jornada vigente para `workedSeconds`.
  *
  * GET puro: no escribe nada.
  */
@@ -47,11 +49,21 @@ export class GetMyClockStatusUseCase {
     ]);
     const now = this.clock.now();
 
-    const lastPunch = await this.uow.withTenant(tenantId, (repos) =>
-      repos.clockPunches.findLastByEmployee(employeeId),
-    );
+    const clockInAt = session?.clockInAt ?? null;
+    const { lastPunch, sessionPunches } = await this.uow.withTenant(tenantId, async (repos) => ({
+      lastPunch: await repos.clockPunches.findLastByEmployee(employeeId),
+      // `[clockInAt, now]`: el cómputo recorta además a la salida si la jornada está cerrada.
+      sessionPunches:
+        clockInAt === null
+          ? []
+          : await repos.clockPunches.findPunchesInRange(
+              employeeId,
+              clockInAt,
+              new Date(now.getTime() + 1),
+            ),
+    }));
 
-    return toClockStatusDto(now, session, shift, lastPunch);
+    return toClockStatusDto(now, session, shift, lastPunch, sessionPunches);
   }
 }
 
@@ -60,6 +72,7 @@ export const toClockStatusDto = (
   session: WorkSessionDto | null,
   shift: ActiveShiftDto,
   lastPunch: PunchFact | null,
+  sessionPunches: readonly PunchFact[],
 ): ClockStatusDto => {
   const state = deriveClockState(session, lastPunch);
   // El turno programado de la jornada vigente ancla el turno y la ventana que se muestran.
@@ -117,5 +130,6 @@ export const toClockStatusDto = (
         ? null
         : session.postCloseCheckoutAt.toISOString(),
     unrecordedOvertimeMinutes: session?.unrecordedOvertimeMinutes ?? null,
+    workedSeconds: workedSecondsOf(session, sessionPunches, now),
   };
 };

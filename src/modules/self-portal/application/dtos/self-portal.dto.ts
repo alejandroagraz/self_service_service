@@ -308,6 +308,14 @@ export class ClockStatusDto {
     description: "Minutos fuera del turno que superaron el saldo de horas extra; null sin jornada.",
   })
   readonly unrecordedOvertimeMinutes!: number | null;
+
+  @IsInt()
+  @Min(0)
+  @Doc({
+    description:
+      "Lote 5.2A-bis: segundos trabajados en la jornada vigente, pausas excluidas, hasta ahora (o hasta la salida si está cerrada); 0 sin jornada. Alimenta el cronómetro de jornada.",
+  })
+  readonly workedSeconds!: number;
 }
 
 /** Parámetros de ruta de `POST /me/shift-overruns/:sessionId/answer` (422 si no es un UUID). */

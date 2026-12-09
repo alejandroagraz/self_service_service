@@ -6,7 +6,8 @@
  *     `sessionId`, `sessionStatus`, `overrun`, `postCloseCheckoutAt` y `unrecordedOvertimeMinutes`;
  *   - el turno y la ventana siguen saliendo de `active-shift` (anclados al turno de la jornada);
  *   - `ON_BREAK` sale de la última marcación propia;
- *   - `GET /me/profile` da el mismo `currentClockStatus` (misma fuente).
+ *   - `GET /me/profile` da el mismo `currentClockStatus` (misma fuente);
+ *   - Lote 5.2A-bis: `workedSeconds` (segundos trabajados en la jornada vigente, pausas excluidas).
  */
 import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
@@ -140,6 +141,8 @@ test("200: jornada NOC ACTIVE a las 02:00 de D+1 → CLOCKED_IN con turno, venta
       overrun: null,
       postCloseCheckoutAt: null,
       unrecordedOvertimeMinutes: 0,
+      // 18:30 → 02:00 sin pausas (el BREAK del otro tenant no cuenta).
+      workedSeconds: 27_000,
     },
   });
   // El employeeId sale de people (servidor) y el tenant/actor del principal, nunca del cliente.
@@ -191,6 +194,8 @@ test("200 ON_BREAK: lo decide onBreak de people; el BREAK propio solo da since",
   const data = (await getStatus()).json().data;
   assert.equal(data.status, "ON_BREAK");
   assert.equal(data.since, vet("2026-11-23T00:15").toISOString());
+  // En pausa el cronómetro se detiene en el BREAK: 18:30 → 00:15.
+  assert.equal(data.workedSeconds, 20_700);
 
   // Con onBreak false (reanudada en people), un BREAK propio NO pone en pausa: manda people.
   h.upstream.currentSession = okData(nocSession({ onBreak: false }));
@@ -221,6 +226,19 @@ test("200 sin jornada vigente: NOT_STARTED, campos de jornada a null, turno y ve
   assert.equal(data.overrun, null);
   assert.equal(data.postCloseCheckoutAt, null);
   assert.equal(data.unrecordedOvertimeMinutes, null);
+  assert.equal(data.workedSeconds, 0);
+});
+
+test("200 workedSeconds: pausar y reanudar conserva lo trabajado y sigue contando con segundos", async () => {
+  h.upstream.currentSession = okData(nocSession());
+  h.uow.seedPunch(TENANT, EMPLOYEE, "CHECK_IN", vet("2026-11-22T18:30"));
+  h.uow.seedPunch(TENANT, EMPLOYEE, "BREAK", vet("2026-11-22T23:00"));
+  h.uow.seedPunch(TENANT, EMPLOYEE, "CHECK_IN", vet("2026-11-23T00:00"));
+  h.clock.set(new Date(vet("2026-11-23T01:00").getTime() + 42_000));
+  const data = (await getStatus()).json().data;
+  assert.equal(data.status, "CLOCKED_IN");
+  // 4h30 antes de la pausa + 1h00m42s tras reanudar.
+  assert.equal(data.workedSeconds, 4.5 * 3600 + 3600 + 42);
 });
 
 test("200 jornada cerrada automáticamente con salida posterior → CLOCKED_OUT desde postCloseCheckoutAt", async () => {
@@ -241,6 +259,8 @@ test("200 jornada cerrada automáticamente con salida posterior → CLOCKED_OUT 
   assert.equal(data.since, lateOut.toISOString());
   assert.equal(data.postCloseCheckoutAt, lateOut.toISOString());
   assert.equal(data.unrecordedOvertimeMinutes, 45);
+  // Cuenta hasta el cierre automático (08:20), no hasta la salida posterior ni hasta ahora.
+  assert.equal(data.workedSeconds, 49_800);
 });
 
 test("200: el perfil usa la misma fuente (currentClockStatus coincide con clock-status)", async () => {
