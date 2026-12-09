@@ -13,7 +13,7 @@
  *
  * Excepción: los cortes del cuerpo de una descarga reenviada desde documents (A7) ocurren DESPUÉS de
  * responder las cabeceras, fuera de `onResponse`. Los cuenta el cliente de documents a través de
- * `DocumentStreamMetrics`, que el contenedor crea una sola vez y `buildHttpApp` añade a este registro.
+ * `DocumentStreamMetrics`, que el contenedor crea una sola vez y `createHttpApp` añade a este registro.
  */
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { collectDefaultMetrics, Counter, Histogram, Registry } from "prom-client";

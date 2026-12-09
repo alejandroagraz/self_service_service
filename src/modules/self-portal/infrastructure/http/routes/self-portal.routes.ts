@@ -9,11 +9,11 @@
  *   - escritura (`/me/clock-punch`, `/me/shift-overruns/:sessionId/answer`): `self_service:punch`.
  *
  * La ruta solo declara método, path, hooks y su `schema` de documentación, y delega en el controller
- * resuelto del contenedor. DEC-16 = A (modo transitorio): las rutas nuevas o modificadas desde el Lote
- * 3.3 (`/me/profile`, `/me/clock-status`, `/me/clock-punch`, desde el 4.2
- * `/me/payslips/:payslipId/content`, desde el 4.4A `/me/absences` y desde el 4.4B1
- * `/me/shift-overruns/:sessionId/answer`) declaran `schema` (`routeSchema`); el
- * resto lo completa el Lote 6.1. El `schema` NO valida: class-validator sigue siendo el validador.
+ * resuelto del contenedor. DEC-16 = A: desde el Lote 6.1A (modo estricto) TODAS declaran `schema`
+ * (`routeSchema`); el Lote 6.1A completó `/me/payslips`, `/me/celebrations`, `/me/celebrations/greet`
+ * (POST y DELETE), `/me/punctuality` y `/me/team-status`. Los errores de sesión, validación, cuerpo,
+ * limitador e interno los deriva `routeSchema`; cada ruta declara solo los propios. El `schema` NO
+ * valida: class-validator (o la validación a mano del controller) sigue siendo el validador.
  */
 import type { FastifyInstance } from "fastify";
 
@@ -27,23 +27,34 @@ import {
   routeSchema,
 } from "../../../../../shared/infrastructure/http/openapi/route-schema";
 import {
+  CelebrationGreetingStateDto,
   ClockPunchHeadersDto,
   ClockPunchRequestDto,
   ClockPunchResultDto,
   ClockStatusDto,
+  EmployeeCelebrationDto,
+  EmployeePunctualityDto,
   EmployeeSelfProfileDto,
+  GreetCelebrationRequestDto,
   MyAbsenceRequestDto,
   MyAbsencesQueryDto,
+  MyCelebrationsQueryDto,
   MyMonthAbsenceDto,
+  MyPayslipSummaryDto,
+  MyPunctualityQueryDto,
+  MyTeamStatusQueryDto,
   PayslipContentParamsDto,
   ShiftOverrunAnswerParamsDto,
   ShiftOverrunAnswerRequestDto,
   ShiftOverrunAnswerResultDto,
+  TeamStatusViewDto,
+  UngreetCelebrationQueryDto,
 } from "../../../application/dtos/self-portal.dto";
 import { SelfPortalController } from "../controllers/self-portal.controller";
 
 const READ_PERMISSION = "self_service:read";
 const PUNCH_PERMISSION = "self_service:punch";
+const TEAM_PERMISSION = "team:read";
 const TAG = "Portal del colaborador";
 
 export const registerSelfPortalRoutes = (app: FastifyInstance): void => {
@@ -95,7 +106,19 @@ export const registerSelfPortalRoutes = (app: FastifyInstance): void => {
 
   app.get(
     "/me/payslips",
-    { preHandler: [authenticate, requirePermission("self_service:read")] },
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "listMyPayslips",
+        summary: "Recibos de pago del empleado autenticado.",
+        description:
+          "Lista sin paginar (meta.total) de los recibos del propio empleado, tal como los devuelve payroll. El empleado se resuelve en people con el token del usuario (404 SSVSLF0001 si no hay ficha vinculada); people o payroll caídos → 503 SSVSLF0002.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        response: { description: "Recibos de pago.", list: [MyPayslipSummaryDto] },
+        errors: ["SELF_PROFILE_NOT_LINKED", "SELF_UPSTREAM_UNAVAILABLE"],
+      }),
+    },
     (request, reply) => controller.payslips(request, reply),
   );
 
@@ -195,19 +218,68 @@ export const registerSelfPortalRoutes = (app: FastifyInstance): void => {
 
   app.get(
     "/me/celebrations",
-    { preHandler: [authenticate, requirePermission("self_service:read")] },
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "listMyCelebrations",
+        summary:
+          "Próximas celebraciones (cumpleaños y aniversarios) del tenant, con su capa social.",
+        description:
+          "Lista sin paginar (meta.total) de people (canal interno) con las felicitaciones del propio servicio: greetingCount, greetedByMe y hasta 5 greeters. Si la capa social no se puede leer, degrada a sin felicitaciones (no falla). windowDays no entero positivo → 422 SSVCOM0001; people caído → 503 SSVSLF0002.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        querystring: MyCelebrationsQueryDto,
+        response: { description: "Próximas celebraciones.", list: [EmployeeCelebrationDto] },
+        errors: ["SELF_UPSTREAM_UNAVAILABLE"],
+      }),
+    },
     (request, reply) => controller.celebrations(request, reply),
   );
 
   app.post(
     "/me/celebrations/greet",
-    { preHandler: [authenticate, requirePermission("self_service:read")] },
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "greetCelebration",
+        summary: "Felicita una celebración (idempotente por autor y celebración).",
+        description:
+          "Registra la felicitación del usuario autenticado a la celebración de celebrantEmployeeId en date (fecha de la celebración, no de nacimiento) y devuelve el estado social resultante. Repetirla no duplica. Cuerpo inválido → 422 SSVCOM0001; datos de la felicitación incoherentes → 422 SSVCGR0001; sin ficha vinculada en people → 404 SSVSLF0001; people caído → 503 SSVSLF0002.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        body: GreetCelebrationRequestDto,
+        response: {
+          description: "Estado social de la celebración.",
+          data: CelebrationGreetingStateDto,
+        },
+        errors: [
+          "CELEBRATION_GREETING_INVALID",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
     (request, reply) => controller.greet(request, reply),
   );
 
   app.delete(
     "/me/celebrations/greet",
-    { preHandler: [authenticate, requirePermission("self_service:read")] },
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "ungreetCelebration",
+        summary: "Retira la felicitación propia de una celebración.",
+        description:
+          "Borra la felicitación del usuario autenticado a la celebración de celebrantEmployeeId en date y devuelve el estado social resultante (200 aunque no hubiera felicitación). celebrantEmployeeId no UUID o date sin formato AAAA-MM-DD → 422 SSVCOM0001.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        querystring: UngreetCelebrationQueryDto,
+        response: {
+          description: "Estado social de la celebración.",
+          data: CelebrationGreetingStateDto,
+        },
+      }),
+    },
     (request, reply) => controller.ungreet(request, reply),
   );
 
@@ -240,13 +312,39 @@ export const registerSelfPortalRoutes = (app: FastifyInstance): void => {
 
   app.get(
     "/me/punctuality",
-    { preHandler: [authenticate, requirePermission("self_service:read")] },
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "getMyPunctuality",
+        summary: "Resumen de puntualidad mensual del empleado autenticado.",
+        description:
+          "Resumen del mes de time (canal interno) más workedMinutesToday, derivado de las marcaciones propias del día civil VET. month AAAA-MM (sin él, mes corriente VET); con otro formato → 422 SSVCOM0001. Sin ficha vinculada en people → 404 SSVSLF0001; people o time caídos → 503 SSVSLF0002.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        querystring: MyPunctualityQueryDto,
+        response: { description: "Puntualidad mensual.", data: EmployeePunctualityDto },
+        errors: ["SELF_PROFILE_NOT_LINKED", "SELF_UPSTREAM_UNAVAILABLE"],
+      }),
+    },
     (request, reply) => controller.punctuality(request, reply),
   );
 
   app.get(
     "/me/team-status",
-    { preHandler: [authenticate, requirePermission("team:read")] },
+    {
+      preHandler: [authenticate, requirePermission(TEAM_PERMISSION)],
+      schema: routeSchema({
+        operationId: "getMyTeamStatus",
+        summary: "Estado del equipo del manager autenticado (sin marcar entrada y ausentes).",
+        description:
+          "Vista de manager (permiso team:read; sin él → 403 SSVCOM0003). date AAAA-MM-DD de calendario real (sin ella, hoy UTC); inválida → 422 SSVCOM0001. Sin ficha vinculada en people → 404 SSVSLF0001; people caído → 503 SSVSLF0002.",
+        tags: [TAG],
+        permission: TEAM_PERMISSION,
+        querystring: MyTeamStatusQueryDto,
+        response: { description: "Estado del equipo.", data: TeamStatusViewDto },
+        errors: ["SELF_PROFILE_NOT_LINKED", "SELF_UPSTREAM_UNAVAILABLE"],
+      }),
+    },
     (request, reply) => controller.teamStatus(request, reply),
   );
 };

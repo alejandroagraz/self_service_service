@@ -1,28 +1,73 @@
 /**
- * DEC-16 = A (01B GAP-026 §7) — Test de deriva del OpenAPI, modo TRANSITORIO.
+ * CONTRATO — deriva del documento OpenAPI (DEC-16 = A, GAP-026 §7; Lote 6.1A, modo ESTRICTO, R4 + R8).
+ * Sin allowlist: lo esperado se deriva de las rutas registradas (inventario `onRoute` del MISMO
+ * ensamblado que producción, `createHttpApp`) menos una exclusión fija y cerrada. Impide que el
+ * documento mienta:
  *
- * Construye el MISMO ensamblado de Fastify que producción (`buildHttpApp`) y comprueba, contra el
- * catálogo de rutas REGISTRADAS (no contra una lista escrita a mano):
- *   - toda ruta de `openapi-allowlist.json` existe y declara `schema` con `operationId`, `tags` y
- *     `x-permission` (en modo `strict`, el Lote 6.1, se exige a todas las rutas);
- *   - el `x-permission` coincide con el preHandler real (`requirePermission`), o es `public` /
- *     `internal` si la ruta no exige permiso; `internal` ⇔ `x-internal: true`;
- *   - los `operationId` no se repiten;
- *   - el documento publicado (`GET /docs/openapi.json`) no contiene operaciones `x-internal` y sí
- *     las rutas documentadas, y las respuestas reales de `clock-status` (con jornada y aviso),
- *     `clock-punch` y `shift-overruns/:sessionId/answer` tienen la forma documentada;
- *   - las respuestas reales de las cinco rutas de horas extra excepcionales (Lote 4.4B2) tienen la
- *     forma documentada (201 en el alta, `meta` paginada en los listados);
- *   - Lote 4.6B: las respuestas reales de `GET /me/enps` y `POST /me/enps/:campaignId` tienen la forma
- *     documentada y el documento declara los códigos `SSVENP*`;
- *   - regresión: con el validador de Fastify desactivado, un cuerpo inválido sigue dando 422.
+ *  0. `OPENAPI_DRIFT` ausente o `"strict"` ⇒ estricto; cualquier otro valor ⇒ el test FALLA (nadie
+ *     puede relajarlo).
+ *  1. Toda ruta registrada (sin las HEAD automáticas ni la exclusión fija) declara `schema` completo:
+ *     `operationId` único en camelCase, `tags`, `summary`, `x-permission`, exactamente una respuesta
+ *     2xx, `params` exactamente igual a los `:param` de la URL, `body` en POST/PUT/PATCH (salvo
+ *     `BODYLESS_ACTIONS`) y en ningún otro método, y la completitud estructural de R8.2: `security`
+ *     coherente con `x-permission`, 401 si no es `public`, 403 en TODA ruta con sesión (R8.8:
+ *     `authenticate` traslada el 403 de identity como `FORBIDDEN`), 422 si hay
+ *     `params`/`querystring`/`body` (salvo `UNVALIDATED_INPUTS`, R8.9).
+ *  2. `x-permission` = la guarda REAL de la ruta, detectada por IDENTIDAD en sus hooks (R8.3,
+ *     `onRequest` incluidos): la clave de `requirePermission` (marca en un `WeakMap` NO exportado que
+ *     solo escribe esa fábrica), `authenticated` (la función `authenticate`), `public` ⇒ sin guarda y en
+ *     `PUBLIC_ROUTES`. Dos claves ⇒ «varias guardas». `internal` NO existe en self_service (BFF
+ *     llamante, sin preHandler de confianza entrante): ninguna ruta puede declararlo. `x-internal` solo
+ *     con el propio documento.
+ *  3. El documento publicado = rutas documentadas no `x-internal` (ni más ni menos), 0 `x-internal`,
+ *     0 `$ref`, 0 componentes (`ALLOWED_COMPONENTS = []`), `info.title` constante, sin `servers`, sin
+ *     `securitySchemes`/`tags` huérfanos.
+ *  4. Regresiones en el ÚNICO scope de prefijo (`/api/v1/self-service`): (a) cuerpo/query inválido ⇒
+ *     422 `SSVCOM0001`, nunca 400 de ajv; (b) en una ruta cuyo `response` tiene
+ *     `additionalProperties: false`, un campo NO declarado sale íntegro; (c) un 4xx del catálogo sale
+ *     con su envelope íntegro (`deepEqual`) aunque la ruta declare `response` para ese status.
+ *  5. Las respuestas reales de las rutas tienen la forma documentada (clock-status con `workedSeconds`,
+ *     DEC-69; marcación; horas extra; bóveda; eNPS; y las seis rutas documentadas en el Lote 6.1A).
+ *
+ * Sin base de datos: aplicación HTTP REAL con los dobles por red del arnés; las rutas cuyo upstream
+ * el arnés no simula usan dobles de caso de uso registrados en el contenedor antes de construirla.
  */
+import "../support/test-env";
+import "reflect-metadata";
+
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 
+import type { RouteOptions } from "fastify";
+import { container } from "tsyringe";
+
+import { GetMyPunctualityUseCase } from "../../src/modules/self-portal/application/use-cases/get-my-punctuality.use-case";
+import { GetMyTeamStatusUseCase } from "../../src/modules/self-portal/application/use-cases/get-my-team-status.use-case";
+import { GreetCelebrationUseCase } from "../../src/modules/self-portal/application/use-cases/greet-celebration.use-case";
+import { ListMyCelebrationsUseCase } from "../../src/modules/self-portal/application/use-cases/list-my-celebrations.use-case";
+import { UngreetCelebrationUseCase } from "../../src/modules/self-portal/application/use-cases/ungreet-celebration.use-case";
+import { ERRORS } from "../../src/shared/errors/error-catalog";
+import { API_PREFIX, OPENAPI_DOCUMENT_ROUTE } from "../../src/shared/infrastructure/http/app";
+import {
+  authenticate,
+  requiredPermissionOf,
+  requirePermission,
+} from "../../src/shared/infrastructure/http/middlewares/authentication.middleware";
+import {
+  ALLOWED_COMPONENTS,
+  OPENAPI_DESCRIPTION,
+  OPENAPI_TITLE,
+  OPENAPI_VERSION,
+  routeCatalogOf,
+  routeInventory,
+} from "../../src/shared/infrastructure/http/openapi/openapi";
+import {
+  AUTHENTICATED_PERMISSION,
+  PUBLIC_PERMISSION,
+  X_INTERNAL,
+  X_PERMISSION,
+} from "../../src/shared/infrastructure/http/openapi/route-schema";
 import {
   activeShiftOk,
   API,
@@ -41,38 +86,144 @@ import {
   teamItemJson,
   teamValidationJson,
 } from "../support/overtime-fixtures";
-import { routeCatalogOf } from "../../src/shared/infrastructure/http/openapi/openapi";
-import {
-  INTERNAL_PERMISSION,
-  PUBLIC_PERMISSION,
-} from "../../src/shared/infrastructure/http/openapi/route-schema";
-
-interface Allowlist {
-  readonly mode: "transitional" | "strict";
-  readonly routes: readonly string[];
-}
 
 type Json = Record<string, unknown>;
 
-const allowlist = JSON.parse(
-  readFileSync(join(__dirname, "openapi-allowlist.json"), "utf8"),
-) as Allowlist;
+// ----- 0. Modo -----
+const MODE = process.env.OPENAPI_DRIFT ?? "strict";
+
+/** Exclusión FIJA y CERRADA (R3): rutas de infraestructura sin `schema`. Constante, sin fichero. */
+const FIXED_EXCLUSION: readonly string[] = ["GET /health", "GET /metrics", "OPTIONS *"];
+
+/** Lista CERRADA de rutas `public` (sin guarda) de self_service: solo el propio documento OpenAPI. */
+const PUBLIC_ROUTES: readonly string[] = [`GET ${OPENAPI_DOCUMENT_ROUTE}`];
+
+/**
+ * Lista CERRADA de acciones POST/PUT/PATCH sin cuerpo (R8.2). Vacía: toda escritura de self_service
+ * lleva cuerpo (la subida de evidencia, binario crudo `string`/`binary`).
+ */
+const BODYLESS_ACTIONS: readonly string[] = [];
+
+/**
+ * Lista CERRADA de rutas con entradas documentadas que su controller NO valida (R8.9, deuda Baja):
+ * no se les exige 422. Vacía: todas validan (`validateDto` o a mano en el controller, con 422).
+ */
+const UNVALIDATED_INPUTS: readonly string[] = [];
 
 let h: Harness;
 const TOKEN = "token-contrato";
+/** Principal SIN `team:read` (regresión 4c: 403 del catálogo con su detalle). */
+const TOKEN_WITHOUT_TEAM = "token-contrato-sin-equipo";
 const TENANT = randomUUID();
 const EMPLOYEE = randomUUID();
 const USER = randomUUID();
 const SESSION = randomUUID();
+const CELEBRANT = randomUUID();
+
+/** Respuesta del doble de puntualidad, con un campo que el `response` NO declara (regresión 4b). */
+const PUNCTUALITY_WITH_EXTRA = {
+  employeeId: EMPLOYEE,
+  month: "2026-12",
+  totalDays: 6,
+  onTimeDays: 5,
+  lateDays: 1,
+  earlyDepartureDays: 0,
+  totalDelayMinutes: 12,
+  punctualityRate: 83.33,
+  graceMinutes: 5,
+  workedMinutesToday: 240,
+  campoNoDeclarado: { anidado: [1, 2, 3] },
+};
+
+const CELEBRATION = {
+  employeeId: CELEBRANT,
+  fullName: "Luis Gómez",
+  departmentName: "NOC",
+  type: "BIRTHDAY",
+  month: 12,
+  day: 12,
+  date: "2026-12-12",
+  years: null,
+  greetingCount: 1,
+  greetedByMe: true,
+  greeters: ["Ana Pérez"],
+};
+
+const GREETING_STATE = {
+  celebrantEmployeeId: CELEBRANT,
+  date: "2026-12-12",
+  greetingCount: 1,
+  greetedByMe: true,
+  greeters: ["Ana Pérez"],
+};
+
+const TEAM_STATUS = {
+  managerEmployeeId: EMPLOYEE,
+  date: "2026-12-09",
+  teamSize: 3,
+  notCheckedIn: [{ employeeId: randomUUID(), fullName: "Carla Ruiz" }],
+  absentToday: [
+    {
+      employeeId: randomUUID(),
+      fullName: "Pedro Díaz",
+      category: "VACATION",
+      startDate: "2026-12-08",
+      endDate: "2026-12-10",
+      returnDate: "2026-12-11",
+    },
+  ],
+};
 
 before(async () => {
+  // Dobles de caso de uso de las rutas cuyo upstream (canal interno de people/time) no simula el arnés.
+  // El controller es `@singleton()` y los captura al construirse en `createHttpApp`.
+  container.registerInstance(GetMyPunctualityUseCase, {
+    execute: async () => PUNCTUALITY_WITH_EXTRA,
+  } as unknown as GetMyPunctualityUseCase);
+  container.registerInstance(GetMyTeamStatusUseCase, {
+    execute: async () => TEAM_STATUS,
+  } as unknown as GetMyTeamStatusUseCase);
+  container.registerInstance(ListMyCelebrationsUseCase, {
+    execute: async () => [CELEBRATION],
+  } as unknown as ListMyCelebrationsUseCase);
+  container.registerInstance(GreetCelebrationUseCase, {
+    execute: async () => GREETING_STATE,
+  } as unknown as GreetCelebrationUseCase);
+  container.registerInstance(UngreetCelebrationUseCase, {
+    execute: async () => ({
+      ...GREETING_STATE,
+      greetingCount: 0,
+      greetedByMe: false,
+      greeters: [],
+    }),
+  } as unknown as UngreetCelebrationUseCase);
+
   h = await buildHarness();
   h.upstream.principals.set(TOKEN, {
     userId: USER,
     tenantId: TENANT,
     permissions: ["self_service:read", "self_service:punch", "team:read"],
   });
+  h.upstream.principals.set(TOKEN_WITHOUT_TEAM, {
+    userId: USER,
+    tenantId: TENANT,
+    permissions: ["self_service:read"],
+  });
   h.upstream.employees.set(TOKEN, { employeeId: EMPLOYEE, userId: USER, fullName: "Ana Pérez" });
+  h.upstream.payslips.set(EMPLOYEE, [
+    {
+      id: randomUUID(),
+      payrollRunId: randomUUID(),
+      periodLabel: "Noviembre 2026",
+      paymentDate: "2026-11-30",
+      grossAmountBs: "1.000,00",
+      deductionsBs: "100,00",
+      netAmountBs: "900,00",
+      referenceAmountUsd: "20,00",
+      bcvRateApplied: "45,00",
+      documentId: randomUUID(),
+    },
+  ]);
   const noc = assignmentJson("2026-11-22", "19:00", "07:00", "Guardia NOC Nocturna 12h", {
     isNightShift: true,
   });
@@ -107,102 +258,241 @@ after(async () => {
   await h.close();
 });
 
-const routeKey = (method: string, url: string): string => `${method} ${url}`;
+const methodOf = (route: RouteOptions): string =>
+  Array.isArray(route.method) ? route.method.join(",") : String(route.method);
 
-/** Path de Fastify (`/x/:id`) al formato del documento OpenAPI (`/x/{id}`). */
-const toOpenapiPath = (url: string): string => url.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+const keyOf = (route: RouteOptions): string => `${methodOf(route)} ${route.url}`;
 
-const documentedRoutes = () => {
-  const catalog = routeCatalogOf(h.app);
-  const required =
-    allowlist.mode === "strict"
-      ? new Set(catalog.map((route) => routeKey(route.method, route.url)))
-      : new Set(allowlist.routes);
-  return { catalog, required };
+/** Rutas registradas sin las HEAD que Fastify duplica de cada GET. */
+const registered = (): RouteOptions[] =>
+  routeInventory(h.app).filter((route) => methodOf(route) !== "HEAD");
+
+/** Rutas que DEBEN llevar `schema`: todas las registradas menos la exclusión fija. */
+const required = (): RouteOptions[] =>
+  registered().filter((route) => !FIXED_EXCLUSION.includes(keyOf(route)));
+
+const schemaOf = (route: RouteOptions): Json => (route.schema ?? {}) as Json;
+
+const routeByKey = (key: string): RouteOptions => {
+  const route = registered().find((r) => keyOf(r) === key);
+  assert.ok(route !== undefined, `ruta no registrada: ${key}`);
+  return route;
 };
 
-test("el catálogo de rutas no está vacío y la allowlist no tiene entradas obsoletas", () => {
-  const { catalog } = documentedRoutes();
-  assert.ok(catalog.length > 0, "el catálogo debe registrar las rutas del servidor");
-  const registered = new Set(catalog.map((route) => routeKey(route.method, route.url)));
-  for (const entry of allowlist.routes) {
-    assert.ok(registered.has(entry), `la allowlist cita una ruta que no existe: ${entry}`);
+const hooksOf = (route: Partial<RouteOptions>): unknown[] =>
+  (["onRequest", "preParsing", "preValidation", "preHandler"] as const).flatMap((phase) => {
+    const value: unknown = route[phase];
+    if (value === undefined) {
+      return [];
+    }
+    return Array.isArray(value) ? (value as unknown[]) : [value];
+  });
+
+/** Guarda REAL de la ruta según sus hooks (por identidad), en el vocabulario de `x-permission`. */
+const realAccess = (route: Partial<RouteOptions>): string => {
+  const hooks = hooksOf(route);
+  const guards = hooks.map(requiredPermissionOf).filter((key): key is string => key !== undefined);
+  if (guards.length > 1) {
+    return `varias guardas (${guards.join(", ")})`;
   }
-  assert.equal(new Set(allowlist.routes).size, allowlist.routes.length, "entradas duplicadas");
+  if (guards.length === 1) {
+    return guards[0] as string;
+  }
+  return hooks.includes(authenticate) ? AUTHENTICATED_PERMISSION : PUBLIC_PERMISSION;
+};
+
+/** `/me/payslips/:payslipId/content` → `/me/payslips/{payslipId}/content` (como @fastify/swagger). */
+const openapiPath = (url: string): string => url.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+
+const publishedOperations = (document: Json): string[] =>
+  Object.entries((document.paths ?? {}) as Record<string, Json>)
+    .flatMap(([path, item]) => Object.keys(item).map((method) => `${method} ${path}`))
+    .sort();
+
+const findRefs = (node: unknown, found: string[] = []): string[] => {
+  if (Array.isArray(node)) {
+    node.forEach((item) => findRefs(item, found));
+  } else if (node !== null && typeof node === "object") {
+    for (const [key, value] of Object.entries(node as Json)) {
+      if (key === "$ref") {
+        found.push(String(value));
+      } else {
+        findRefs(value, found);
+      }
+    }
+  }
+  return found;
+};
+
+const fetchPublished = async (): Promise<Json> => {
+  const response = await h.app.inject({ method: "GET", url: OPENAPI_DOCUMENT_ROUTE });
+  assert.equal(response.statusCode, 200);
+  return response.json<Json>();
+};
+
+test("0. modo: OPENAPI_DRIFT ausente o 'strict'; cualquier otro valor falla", () => {
+  assert.equal(MODE, "strict", `OPENAPI_DRIFT=${MODE}: el test de deriva solo admite 'strict'`);
 });
 
-test("toda ruta exigida declara operationId, tags y x-permission coherente con su preHandler real", () => {
-  const { catalog, required } = documentedRoutes();
-  for (const route of catalog) {
-    const key = routeKey(route.method, route.url);
-    if (!required.has(key)) {
-      continue;
+test("exclusión fija: son exactamente las rutas registradas sin schema", () => {
+  const keys = registered().map(keyOf);
+  for (const entry of FIXED_EXCLUSION) {
+    assert.ok(keys.includes(entry), `la exclusión fija cita una ruta no registrada: ${entry}`);
+  }
+  const withoutSchema = registered()
+    .filter((route) => typeof schemaOf(route).operationId !== "string")
+    .map(keyOf)
+    .sort();
+  assert.deepEqual(withoutSchema, [...FIXED_EXCLUSION].sort());
+});
+
+test("1. toda ruta exigida declara schema completo y estructuralmente coherente (R3, R8.2, R8.8, R8.9)", () => {
+  const routes = required();
+  assert.ok(routes.length > 0);
+  const keys = routes.map(keyOf);
+  for (const entry of [...BODYLESS_ACTIONS, ...UNVALIDATED_INPUTS]) {
+    assert.ok(keys.includes(entry), `lista cerrada con una ruta no registrada: ${entry}`);
+  }
+  for (const route of routes) {
+    const schema = schemaOf(route);
+    const where = keyOf(route);
+    const method = methodOf(route);
+    assert.match(String(schema.operationId), /^[a-z][A-Za-z0-9]*$/, `${where}: operationId`);
+    assert.ok(Array.isArray(schema.tags) && schema.tags.length > 0, `${where}: faltan tags`);
+    assert.equal(typeof schema.summary, "string", `${where}: falta summary`);
+    const xPermission = schema[X_PERMISSION];
+    assert.equal(typeof xPermission, "string", `${where}: falta x-permission`);
+
+    const response = schema.response as Record<string, Json> | undefined;
+    assert.ok(response !== undefined, `${where}: falta response`);
+    const statuses = Object.keys(response);
+    const success = statuses.filter((status) => /^2\d\d$/.test(status));
+    assert.equal(success.length, 1, `${where}: debe declarar exactamente una respuesta 2xx`);
+    for (const [status, body] of Object.entries(response)) {
+      assert.equal(typeof body.description, "string", `${where} ${status}: sin description`);
     }
-    const schema = route.schema;
-    assert.ok(schema !== undefined, `${key}: sin schema`);
-    assert.equal(typeof schema.operationId, "string", `${key}: sin operationId`);
-    assert.ok((schema.operationId as string).length > 0, `${key}: operationId vacío`);
-    assert.ok(
-      Array.isArray(schema.tags) && schema.tags.length > 0,
-      `${key}: sin tags (quedaría oculta del documento)`,
-    );
-    const permission = schema["x-permission"];
-    assert.equal(typeof permission, "string", `${key}: sin x-permission`);
-    if (route.requiredPermission !== undefined) {
-      assert.equal(permission, route.requiredPermission, `${key}: x-permission ≠ preHandler real`);
-      assert.deepEqual(schema.security, [{ bearerAuth: [] }], `${key}: falta security bearer`);
-    } else {
-      assert.ok(
-        permission === PUBLIC_PERMISSION || permission === INTERNAL_PERMISSION,
-        `${key}: sin requirePermission debe documentarse como public o internal`,
+
+    const pathParams = [...String(route.url).matchAll(/:([A-Za-z0-9_]+)/g)].map((m) => m[1]);
+    const params = schema.params as Json | undefined;
+    const declared = Object.keys((params?.properties as Json | undefined) ?? {});
+    assert.deepEqual(declared.sort(), [...pathParams].sort(), `${where}: params ≠ :params`);
+
+    if (["POST", "PUT", "PATCH"].includes(method)) {
+      assert.equal(
+        schema.body !== undefined,
+        !BODYLESS_ACTIONS.includes(where),
+        `${where}: body obligatorio salvo BODYLESS_ACTIONS`,
       );
-      assert.deepEqual(schema.security, [], `${key}: una ruta sin permiso no declara bearer`);
+    } else {
+      assert.equal(schema.body, undefined, `${where}: body en un ${method}`);
+    }
+
+    const access = xPermission as string;
+    const isPublic = access === PUBLIC_PERMISSION;
+    assert.deepEqual(
+      schema.security,
+      isPublic ? [] : [{ bearerAuth: [] }],
+      `${where}: security incoherente con x-permission=${access}`,
+    );
+    assert.equal(statuses.includes("401"), !isPublic, `${where}: 401 sii no es public`);
+    // R8.8: `authenticate` puede responder 403 por sí misma (identity-client traslada el 403 de
+    // `sessions/verify` como FORBIDDEN), así que también las `authenticated` lo declaran.
+    assert.equal(statuses.includes("403"), !isPublic, `${where}: 403 sii no es public (R8.8)`);
+    const hasInputs =
+      schema.params !== undefined || schema.querystring !== undefined || schema.body !== undefined;
+    if (hasInputs && !UNVALIDATED_INPUTS.includes(where)) {
+      assert.ok(statuses.includes("422"), `${where}: 422 obligatorio con params/query/body`);
+    }
+    if (UNVALIDATED_INPUTS.includes(where)) {
+      assert.ok(!statuses.includes("422"), `${where}: no valida sus entradas y declara 422`);
+    }
+  }
+  const operationIds = routes.map((route) => schemaOf(route).operationId);
+  assert.equal(new Set(operationIds).size, operationIds.length, "operationId repetido");
+});
+
+test("2. x-permission / x-internal coinciden con la guarda REAL (por identidad)", () => {
+  for (const route of required()) {
+    const schema = schemaOf(route);
+    const where = keyOf(route);
+    const xPermission = schema[X_PERMISSION] as string;
+    assert.notEqual(xPermission, "internal", `${where}: self_service no tiene guarda de confianza`);
+    assert.equal(
+      realAccess(route),
+      xPermission,
+      `${where}: x-permission no coincide con sus hooks`,
+    );
+    if (xPermission === PUBLIC_PERMISSION) {
+      assert.ok(PUBLIC_ROUTES.includes(where), `${where}: public fuera de PUBLIC_ROUTES`);
     }
     assert.equal(
-      schema["x-internal"] === true,
-      permission === INTERNAL_PERMISSION,
-      `${key}: x-internal debe acompañar a x-permission=internal`,
+      schema[X_INTERNAL] === true,
+      where === `GET ${OPENAPI_DOCUMENT_ROUTE}`,
+      `${where}: x-internal solo con el propio documento`,
     );
   }
-});
-
-test("los operationId son únicos", () => {
-  const ids = routeCatalogOf(h.app)
-    .map((route) => route.schema?.operationId)
-    .filter((id): id is string => typeof id === "string");
-  assert.equal(new Set(ids).size, ids.length, `operationId repetido: ${ids.join(", ")}`);
-});
-
-test("el documento publicado no contiene operaciones x-internal y sí las rutas documentadas", async () => {
-  const res = await h.app.inject({ method: "GET", url: `${API}/docs/openapi.json` });
-  assert.equal(res.statusCode, 200);
-  const document = res.json() as { openapi: string; paths: Record<string, Record<string, Json>> };
-  assert.match(document.openapi, /^3\.0\./);
-
-  for (const [path, item] of Object.entries(document.paths)) {
-    for (const [method, operation] of Object.entries(item)) {
-      assert.notEqual(operation["x-internal"], true, `publicado con x-internal: ${method} ${path}`);
-    }
+  const keys = registered().map(keyOf);
+  for (const entry of PUBLIC_ROUTES) {
+    assert.ok(keys.includes(entry), `PUBLIC_ROUTES cita una ruta no registrada: ${entry}`);
   }
-  const { catalog, required } = documentedRoutes();
-  for (const route of catalog) {
-    const key = routeKey(route.method, route.url);
-    if (!required.has(key) || route.schema?.["x-internal"] === true) {
+});
+
+test("2b. el detector reconoce authenticated y marca dos claves de permiso como «varias guardas»", () => {
+  assert.equal(realAccess({ preHandler: [authenticate] }), AUTHENTICATED_PERMISSION);
+  assert.equal(realAccess({ onRequest: [authenticate] }), AUTHENTICATED_PERMISSION);
+  assert.equal(realAccess({}), PUBLIC_PERMISSION);
+  const permissionHooks = hooksOf(routeByKey(`GET ${API_PREFIX}/me/team-status`));
+  assert.equal(realAccess({ preHandler: permissionHooks as never }), "team:read");
+  assert.match(
+    realAccess({
+      preHandler: [...permissionHooks, requirePermission("self_service:read")] as never,
+    }),
+    /^varias guardas/,
+  );
+  // Una función con la misma forma que `authenticate` pero OTRA referencia no cuenta como guarda.
+  const lookalike = async (): Promise<void> => undefined;
+  assert.equal(realAccess({ preHandler: [lookalike] }), PUBLIC_PERMISSION);
+});
+
+test("3. documento publicado = rutas documentadas no x-internal; sin $ref, componentes ni huérfanos", async () => {
+  const published = await fetchPublished();
+  assert.equal(published.openapi, "3.0.3");
+  assert.deepEqual(published.info, {
+    title: OPENAPI_TITLE,
+    description: OPENAPI_DESCRIPTION,
+    version: OPENAPI_VERSION,
+  });
+  assert.equal(published.servers, undefined);
+
+  const expected = required()
+    .filter((route) => schemaOf(route)[X_INTERNAL] !== true)
+    .map((route) => `${methodOf(route).toLowerCase()} ${openapiPath(String(route.url))}`)
+    .sort();
+  assert.deepEqual(publishedOperations(published), expected);
+
+  const paths = published.paths as Record<string, Record<string, Json>>;
+  for (const route of required()) {
+    const schema = schemaOf(route);
+    const inPublished = paths[openapiPath(String(route.url))]?.[methodOf(route).toLowerCase()];
+    if (schema[X_INTERNAL] === true) {
+      assert.equal(inPublished, undefined, `${keyOf(route)} es interna y se publicó`);
       continue;
     }
-    const operation = document.paths[toOpenapiPath(route.url)]?.[route.method.toLowerCase()];
-    assert.ok(operation !== undefined, `${key}: falta en el documento publicado`);
-    assert.equal(operation.operationId, route.schema?.operationId);
-    assert.equal(operation["x-permission"], route.schema?.["x-permission"]);
+    assert.ok(inPublished !== undefined, `${keyOf(route)} no se publicó`);
+    assert.equal(inPublished.operationId, schema.operationId);
+    assert.equal(inPublished[X_PERMISSION], schema[X_PERMISSION]);
+    assert.notEqual(inPublished[X_INTERNAL], true, `${keyOf(route)} es x-internal`);
   }
-  assert.equal(
-    document.paths[`${API}/docs/openapi.json`],
-    undefined,
-    "la ruta interna no se publica",
-  );
+
+  assert.deepEqual(findRefs(published), [], "el documento publicado tiene $ref");
+  assert.deepEqual(ALLOWED_COMPONENTS, []);
+  const components = (published.components ?? {}) as Json;
+  assert.equal(components.schemas, undefined, "ALLOWED_COMPONENTS = []");
+  assert.deepEqual(Object.keys((components.securitySchemes ?? {}) as Json), ["bearerAuth"]);
+  assert.equal(published.tags, undefined);
 
   // El 409 de la marcación documenta los dos códigos reales del catálogo.
-  const punch = document.paths[`${API}/me/clock-punch`]?.post as Json;
+  const punch = paths[`${API}/me/clock-punch`]?.post as Json;
   const conflict = (punch.responses as Json)["409"] as Json;
   const codes = (
     (((conflict.content as Json)["application/json"] as Json).schema as Json).properties as Json
@@ -564,13 +854,170 @@ test("Lote 4.6B: las respuestas reales de las encuestas eNPS tienen la forma doc
   assert.deepEqual((codesOf(submit, "503") as Json).enum, ["SSVCOM0013", "SSVSLF0002"]);
 });
 
-test("regresión: con el validador de Fastify desactivado, un cuerpo inválido da 422 (no 400)", async () => {
+test("Lote 6.1A: las respuestas reales de las seis rutas documentadas tienen la forma documentada", async () => {
+  const auth = { authorization: `Bearer ${TOKEN}` };
+  const listCases: [string, string][] = [
+    [`${API}/me/payslips`, `${API}/me/payslips`],
+    [`${API}/me/celebrations?windowDays=30`, `${API}/me/celebrations`],
+  ];
+  for (const [url, route] of listCases) {
+    const res = await h.app.inject({ method: "GET", url, headers: auth });
+    assert.equal(res.statusCode, 200, `${url}: ${res.body}`);
+    const body = res.json() as { data: unknown[] };
+    assertShape(body, okSchemaOf("GET", route), route);
+    assert.ok(body.data.length > 0, `${route}: lista vacía, la forma no se comprueba`);
+    const itemSchema = (okSchemaOf("GET", route).properties as Record<string, Json>).data
+      .items as Json;
+    for (const item of body.data) {
+      assertShape(item, itemSchema, `${route}[]`);
+    }
+  }
+
+  const objectCases: {
+    method: "GET" | "POST" | "DELETE";
+    url: string;
+    route: string;
+    payload?: Json;
+  }[] = [
+    { method: "GET", url: `${API}/me/team-status?date=2026-12-09`, route: `${API}/me/team-status` },
+    {
+      method: "POST",
+      url: `${API}/me/celebrations/greet`,
+      route: `${API}/me/celebrations/greet`,
+      payload: { celebrantEmployeeId: CELEBRANT, type: "BIRTHDAY", date: "2026-12-12" },
+    },
+    {
+      method: "DELETE",
+      url: `${API}/me/celebrations/greet?celebrantEmployeeId=${CELEBRANT}&date=2026-12-12`,
+      route: `${API}/me/celebrations/greet`,
+    },
+  ];
+  for (const { method, url, route, payload } of objectCases) {
+    const res = await h.app.inject({
+      method,
+      url,
+      headers: payload === undefined ? auth : { ...auth, "content-type": "application/json" },
+      payload,
+    });
+    assert.equal(res.statusCode, 200, `${method} ${url}: ${res.body}`);
+    assertShape(res.json(), okSchemaOf(method, route), `${method} ${route}`);
+  }
+  const team = (
+    await h.app.inject({ method: "GET", url: `${API}/me/team-status`, headers: auth })
+  ).json() as { data: { notCheckedIn: unknown[]; absentToday: unknown[] } };
+  const teamData = (okSchemaOf("GET", `${API}/me/team-status`).properties as Record<string, Json>)
+    .data.properties as Record<string, Json>;
+  assertShape(team.data.notCheckedIn[0], teamData.notCheckedIn.items as Json, "notCheckedIn[]");
+  assertShape(team.data.absentToday[0], teamData.absentToday.items as Json, "absentToday[]");
+});
+
+// ----- 4. Regresiones (único scope de prefijo: /api/v1/self-service) -----
+
+test("4a. regresión: con el validador de Fastify desactivado, una entrada inválida da 422 SSVCOM0001 (no 400)", async () => {
+  const cases: { method: "GET" | "POST" | "DELETE"; url: string; payload?: unknown }[] = [
+    // Tipo que el JSON Schema declara como string-enum: ajv daría 400.
+    { method: "POST", url: `${API}/me/clock-punch`, payload: { action: 42 } },
+    // Lote 6.1A: cuerpo con tipos incorrectos y una propiedad no declarada (forbidNonWhitelisted).
+    {
+      method: "POST",
+      url: `${API}/me/celebrations/greet`,
+      payload: { celebrantEmployeeId: "x", type: 1, date: "ayer", extra: true },
+    },
+    // Query que el esquema declara integer (validada a mano en el controller).
+    { method: "GET", url: `${API}/me/celebrations?windowDays=abc` },
+    // Query fuera del patrón documentado.
+    { method: "GET", url: `${API}/me/punctuality?month=2026-13` },
+    { method: "GET", url: `${API}/me/team-status?date=2026-02-31` },
+    // Query obligatoria ausente.
+    { method: "DELETE", url: `${API}/me/celebrations/greet` },
+    // Query validada con `validateDto`.
+    { method: "GET", url: `${API}/me/absences?year=1999` },
+  ];
+  for (const { method, url, payload } of cases) {
+    const res = await h.app.inject({
+      method,
+      url,
+      headers:
+        payload === undefined
+          ? { authorization: `Bearer ${TOKEN}` }
+          : { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      payload: payload as never,
+    });
+    assert.equal(res.statusCode, 422, `${method} ${url}: ${res.body}`);
+    const body = res.json<Json>();
+    assert.equal(body.code, ERRORS.VALIDATION_FAILED.code, `${method} ${url}`);
+    assert.equal(body.success, false);
+    assert.ok(Array.isArray(body.errors) && body.errors.length > 0, `${method} ${url}: errors`);
+  }
+});
+
+test("4b. regresión: un campo NO declarado en un response con additionalProperties:false sale íntegro", async () => {
+  const route = routeByKey(`GET ${API_PREFIX}/me/punctuality`);
+  const ok = (schemaOf(route).response as Record<string, Json>)["200"] as Json;
+  assert.equal(ok.additionalProperties, false, "envelope cerrado");
+  const data = (ok.properties as Record<string, Json>).data as Json;
+  assert.equal(data.additionalProperties, false, "data cerrado");
+  assert.equal(
+    (data.properties as Json).campoNoDeclarado,
+    undefined,
+    "el campo de la prueba no debe estar documentado",
+  );
+
   const res = await h.app.inject({
-    method: "POST",
-    url: `${API}/me/clock-punch`,
-    headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
-    payload: { action: 42 },
+    method: "GET",
+    url: `${API}/me/punctuality?month=2026-12`,
+    headers: { authorization: `Bearer ${TOKEN}` },
   });
-  assert.equal(res.statusCode, 422);
-  assert.equal(res.json().code, "SSVCOM0001");
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json<Json>().data, PUNCTUALITY_WITH_EXTRA);
+});
+
+test("4c. regresión: un 4xx del catálogo sale con su envelope íntegro aunque la ruta lo declare", async () => {
+  // 401 sin token en una ruta que declara 401.
+  const punctuality = routeByKey(`GET ${API_PREFIX}/me/punctuality`);
+  assert.ok(Object.keys(schemaOf(punctuality).response as Json).includes("401"));
+  const unauthorized = await h.app.inject({ method: "GET", url: `${API}/me/punctuality` });
+  assert.equal(unauthorized.statusCode, 401);
+  assert.deepEqual(unauthorized.json<Json>(), {
+    success: false,
+    statusCode: 401,
+    code: ERRORS.UNAUTHORIZED.code,
+    message: ERRORS.UNAUTHORIZED.message,
+    data: null,
+    errors: [],
+  });
+
+  // 403 del permiso que falta, con su detalle, en una ruta que declara 403.
+  const teamStatus = routeByKey(`GET ${API_PREFIX}/me/team-status`);
+  assert.ok(Object.keys(schemaOf(teamStatus).response as Json).includes("403"));
+  const forbidden = await h.app.inject({
+    method: "GET",
+    url: `${API}/me/team-status`,
+    headers: { authorization: `Bearer ${TOKEN_WITHOUT_TEAM}` },
+  });
+  assert.equal(forbidden.statusCode, 403);
+  assert.deepEqual(forbidden.json<Json>(), {
+    success: false,
+    statusCode: 403,
+    code: ERRORS.FORBIDDEN.code,
+    message: ERRORS.FORBIDDEN.message,
+    data: null,
+    errors: [{ field: "permission", issue: "team:read" }],
+  });
+
+  // 422 de validación, con su detalle, en una ruta que declara 422.
+  const invalid = await h.app.inject({
+    method: "GET",
+    url: `${API}/me/punctuality?month=13`,
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  assert.equal(invalid.statusCode, 422);
+  assert.deepEqual(invalid.json<Json>(), {
+    success: false,
+    statusCode: 422,
+    code: ERRORS.VALIDATION_FAILED.code,
+    message: ERRORS.VALIDATION_FAILED.message,
+    data: null,
+    errors: [{ field: "month", issue: "Se requiere un `month` con formato AAAA-MM." }],
+  });
 });

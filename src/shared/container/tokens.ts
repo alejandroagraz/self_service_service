@@ -42,6 +42,6 @@ export const TOKENS = {
   // de escritura; el empleado viaja en `x-employee-id` (C-69).
   EnpsClient: Symbol.for("IEnpsClient"),
   // Contador de cortes del cuerpo de las descargas de documents (A7, MD-4). Lo comparten el
-  // `DocumentsClient` (que cuenta) y `buildHttpApp` (que lo expone en `/metrics`).
+  // `DocumentsClient` (que cuenta) y `createHttpApp` (que lo expone en `/metrics`).
   DocumentStreamMetrics: Symbol.for("DocumentStreamMetrics"),
 } as const;

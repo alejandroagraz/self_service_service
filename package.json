@@ -4,6 +4,8 @@
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "check:openapi-dist": "tsc -p tsconfig.json && node scripts/check-openapi-dist.js",
+    "openapi:dump": "tsc -p tsconfig.json && node scripts/check-openapi-dist.js --dump",
     "dev": "tsx watch src/main.ts",
     "test": "node --import tsx --test tests/unit/*.test.ts tests/http/*.test.ts tests/contract/*.test.ts tests/invariants/*.test.ts",
     "test:nodb": "node --import tsx --test tests/unit/*.test.ts tests/http/*.test.ts tests/contract/*.test.ts",

@@ -1,4 +1,5 @@
 import {
+  IsArray,
   IsBoolean,
   IsIn,
   IsInt,
@@ -357,35 +358,111 @@ export class ShiftOverrunAnswerResultDto {
 /** Tipo de celebración expuesto por el BFF (`GET /me/celebrations`). */
 export type CelebrationType = "BIRTHDAY" | "WORK_ANNIVERSARY";
 
-/** Un ítem de celebración (cumpleaños / aniversario) para la vista de equipo del portal. */
-export interface EmployeeCelebrationDto {
-  readonly employeeId: string;
-  readonly fullName: string;
-  readonly departmentName: string;
-  readonly type: CelebrationType;
-  readonly month: number;
-  readonly day: number;
-  readonly date: string;
+const CELEBRATION_TYPES: CelebrationType[] = ["BIRTHDAY", "WORK_ANNIVERSARY"];
+
+/**
+ * Un ítem de celebración (cumpleaños / aniversario) para la vista de equipo del portal. Clase de
+ * RESPUESTA (solo documentación del OpenAPI, Lote 6.1A): nunca se instancia ni se valida.
+ */
+export class EmployeeCelebrationDto {
+  @IsUUID()
+  readonly employeeId!: string;
+
+  @IsString()
+  readonly fullName!: string;
+
+  @IsString()
+  readonly departmentName!: string;
+
+  @IsIn(CELEBRATION_TYPES)
+  readonly type!: CelebrationType;
+
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  readonly month!: number;
+
+  @IsInt()
+  @Min(1)
+  @Max(31)
+  readonly day!: number;
+
+  @Matches(DATE_PATTERN)
+  @Doc({ description: "Fecha de la celebración (AAAA-MM-DD) dentro de la ventana." })
+  readonly date!: string;
+
   /** Años de empresa en un aniversario; `null` para cumpleaños (no se expone la edad). */
-  readonly years: number | null;
+  @IsInt()
+  @Doc({
+    nullable: true,
+    description: "Años de empresa en un aniversario; null en un cumpleaños (no se expone la edad).",
+  })
+  readonly years!: number | null;
+
   /** Número de felicitaciones que ha recibido esta celebración. */
-  readonly greetingCount: number;
+  @IsInt()
+  @Min(0)
+  readonly greetingCount!: number;
+
   /** `true` si el usuario autenticado ya felicitó esta celebración. */
-  readonly greetedByMe: boolean;
+  @IsBoolean()
+  readonly greetedByMe!: boolean;
+
   /** Nombres (distintos) de quienes felicitaron, como máximo 5. */
-  readonly greeters: readonly string[];
+  @IsArray()
+  @IsString({ each: true })
+  @Doc({ description: "Nombres distintos de quienes felicitaron (como máximo 5)." })
+  readonly greeters!: readonly string[];
 }
 
 /**
  * Estado social de una celebración concreta (`POST`/`DELETE /me/celebrations/greet`). Describe las
- * felicitaciones de la celebración de `celebrantEmployeeId` en `date` tras la operación.
+ * felicitaciones de la celebración de `celebrantEmployeeId` en `date` tras la operación. Clase de
+ * RESPUESTA (solo documentación del OpenAPI, Lote 6.1A).
  */
-export interface CelebrationGreetingStateDto {
-  readonly celebrantEmployeeId: string;
-  readonly date: string;
-  readonly greetingCount: number;
-  readonly greetedByMe: boolean;
-  readonly greeters: readonly string[];
+export class CelebrationGreetingStateDto {
+  @IsUUID()
+  readonly celebrantEmployeeId!: string;
+
+  @Matches(DATE_PATTERN)
+  readonly date!: string;
+
+  @IsInt()
+  @Min(0)
+  readonly greetingCount!: number;
+
+  @IsBoolean()
+  readonly greetedByMe!: boolean;
+
+  @IsArray()
+  @IsString({ each: true })
+  @Doc({ description: "Nombres distintos de quienes felicitaron (como máximo 5)." })
+  readonly greeters!: readonly string[];
+}
+
+/**
+ * Query de `GET /me/celebrations` (SOLO documentación del OpenAPI): la valida el controller a mano
+ * (`windowDays` no entero positivo → 422 `SSVCOM0001`).
+ */
+export class MyCelebrationsQueryDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Doc({ description: "Días de la ventana de próximas celebraciones (entero positivo)." })
+  windowDays?: number;
+}
+
+/**
+ * Query de `DELETE /me/celebrations/greet` (SOLO documentación del OpenAPI): la valida el controller a
+ * mano (UUID y `AAAA-MM-DD`; si falta o no cumple → 422 `SSVCOM0001`).
+ */
+export class UngreetCelebrationQueryDto {
+  @IsUUID()
+  celebrantEmployeeId!: string;
+
+  @Matches(DATE_PATTERN)
+  @Doc({ description: "Fecha de la celebración (AAAA-MM-DD)." })
+  date!: string;
 }
 
 /**
@@ -413,19 +490,102 @@ export class GreetCelebrationRequestDto {
   message?: string;
 }
 
-/** Resumen de puntualidad mensual del empleado (`GET /me/punctuality`). */
-export interface EmployeePunctualityDto {
-  readonly employeeId: string;
-  readonly month: string;
-  readonly totalDays: number;
-  readonly onTimeDays: number;
-  readonly lateDays: number;
-  readonly earlyDepartureDays: number;
-  readonly totalDelayMinutes: number;
-  readonly punctualityRate: number;
-  readonly graceMinutes: number;
+/**
+ * Resumen de puntualidad mensual del empleado (`GET /me/punctuality`). Clase de RESPUESTA (solo
+ * documentación del OpenAPI, Lote 6.1A).
+ */
+export class EmployeePunctualityDto {
+  @IsUUID()
+  readonly employeeId!: string;
+
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  readonly month!: string;
+
+  @IsInt()
+  readonly totalDays!: number;
+
+  @IsInt()
+  readonly onTimeDays!: number;
+
+  @IsInt()
+  readonly lateDays!: number;
+
+  @IsInt()
+  readonly earlyDepartureDays!: number;
+
+  @IsInt()
+  readonly totalDelayMinutes!: number;
+
+  @IsNumber()
+  readonly punctualityRate!: number;
+
+  @IsInt()
+  readonly graceMinutes!: number;
+
   /** Minutos trabajados hoy (día civil UTC), derivados de las marcaciones de reloj. Entero >= 0. */
-  readonly workedMinutesToday: number;
+  @IsInt()
+  @Min(0)
+  @Doc({
+    description:
+      "Minutos trabajados hoy (día civil VET), derivados de las marcaciones propias. Entero >= 0.",
+  })
+  readonly workedMinutesToday!: number;
+}
+
+/**
+ * Query de `GET /me/punctuality` (SOLO documentación del OpenAPI): la valida el controller a mano
+ * (`month` sin formato `AAAA-MM` → 422 `SSVCOM0001`; sin él, mes corriente VET).
+ */
+export class MyPunctualityQueryDto {
+  @IsOptional()
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/)
+  @Doc({ description: "AAAA-MM. Sin él, el mes corriente en hora de Venezuela." })
+  month?: string;
+}
+
+/**
+ * Un recibo de pago propio (`GET /me/payslips`). Clase de RESPUESTA (solo documentación del OpenAPI,
+ * Lote 6.1A) con la forma de `EmployeePayslipSummaryDto` (`payroll-client.port.ts`).
+ */
+export class MyPayslipSummaryDto {
+  @IsUUID()
+  readonly id!: string;
+
+  @IsUUID()
+  readonly payrollRunId!: string;
+
+  @IsString()
+  readonly periodLabel!: string;
+
+  @IsString()
+  readonly paymentDate!: string;
+
+  @IsString()
+  @Doc({ nullable: true, description: "Monto bruto tal como lo formatea payroll (es-VE)." })
+  readonly grossAmountBs!: string | null;
+
+  @IsString()
+  @Doc({ nullable: true })
+  readonly deductionsBs!: string | null;
+
+  @IsString()
+  @Doc({ nullable: true })
+  readonly netAmountBs!: string | null;
+
+  @IsString()
+  @Doc({ nullable: true })
+  readonly referenceAmountUsd!: string | null;
+
+  @IsString()
+  @Doc({ nullable: true })
+  readonly bcvRateApplied!: string | null;
+
+  @IsUUID()
+  @Doc({
+    nullable: true,
+    description: "Documento PDF del recibo (GET /me/payslips/:payslipId/content), o null.",
+  })
+  readonly documentId!: string | null;
 }
 
 /**
@@ -499,27 +659,62 @@ export class MyAbsenceRequestDto {
   readonly createdAt!: string;
 }
 
-/** Miembro del equipo (vista de manager, `GET /me/team-status`). */
-export interface TeamMemberSummaryDto {
-  readonly employeeId: string;
-  readonly fullName: string;
+/** Miembro del equipo (vista de manager, `GET /me/team-status`). Clase de RESPUESTA (doc. OpenAPI). */
+export class TeamMemberSummaryDto {
+  @IsUUID()
+  readonly employeeId!: string;
+
+  @IsString()
+  readonly fullName!: string;
 }
 
-/** Miembro del equipo ausente hoy (vista de manager, `GET /me/team-status`). */
-export interface AbsentTeamMemberSummaryDto {
-  readonly employeeId: string;
-  readonly fullName: string;
-  readonly category: string;
-  readonly startDate: string;
-  readonly endDate: string;
-  readonly returnDate: string;
+/** Miembro del equipo ausente hoy (vista de manager, `GET /me/team-status`). Clase de RESPUESTA. */
+export class AbsentTeamMemberSummaryDto {
+  @IsUUID()
+  readonly employeeId!: string;
+
+  @IsString()
+  readonly fullName!: string;
+
+  @IsString()
+  readonly category!: string;
+
+  @Matches(DATE_PATTERN)
+  readonly startDate!: string;
+
+  @Matches(DATE_PATTERN)
+  readonly endDate!: string;
+
+  @Matches(DATE_PATTERN)
+  readonly returnDate!: string;
 }
 
-/** Estado del equipo del manager hoy (`GET /me/team-status`). */
-export interface TeamStatusViewDto {
-  readonly managerEmployeeId: string;
-  readonly date: string;
-  readonly teamSize: number;
-  readonly notCheckedIn: readonly TeamMemberSummaryDto[];
-  readonly absentToday: readonly AbsentTeamMemberSummaryDto[];
+/** Estado del equipo del manager hoy (`GET /me/team-status`). Clase de RESPUESTA (doc. OpenAPI). */
+export class TeamStatusViewDto {
+  @IsUUID()
+  readonly managerEmployeeId!: string;
+
+  @Matches(DATE_PATTERN)
+  readonly date!: string;
+
+  @IsInt()
+  @Min(0)
+  readonly teamSize!: number;
+
+  @Doc({ nested: () => TeamMemberSummaryDto, each: true })
+  readonly notCheckedIn!: readonly TeamMemberSummaryDto[];
+
+  @Doc({ nested: () => AbsentTeamMemberSummaryDto, each: true })
+  readonly absentToday!: readonly AbsentTeamMemberSummaryDto[];
+}
+
+/**
+ * Query de `GET /me/team-status` (SOLO documentación del OpenAPI): la valida el controller a mano
+ * (`date` que no sea una fecha de calendario real `AAAA-MM-DD` → 422 `SSVCOM0001`; sin ella, hoy UTC).
+ */
+export class MyTeamStatusQueryDto {
+  @IsOptional()
+  @Matches(DATE_PATTERN)
+  @Doc({ description: "AAAA-MM-DD (fecha de calendario real). Sin ella, hoy (UTC)." })
+  date?: string;
 }

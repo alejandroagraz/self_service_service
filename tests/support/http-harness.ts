@@ -1,5 +1,5 @@
 /**
- * Arnés de los tests HTTP/contrato: el MISMO ensamblado de Fastify que producción (`buildHttpApp`:
+ * Arnés de los tests HTTP/contrato: el MISMO ensamblado de Fastify que producción (`createHttpApp`:
  * rutas, preHandlers, manejador de errores, OpenAPI) con dobles en los bordes:
  *
  *   - Un servidor HTTP local (`node:http`) hace de identity (`/sessions/verify`), de people
@@ -51,7 +51,10 @@ import { PayrollClient } from "../../src/shared/infrastructure/http/payroll-clie
 import { PeopleClient } from "../../src/shared/infrastructure/http/people-client";
 import { PeopleInternalClient } from "../../src/shared/infrastructure/http/people-internal-client";
 import { TalentClient } from "../../src/shared/infrastructure/http/talent-client";
-import { buildHttpApp } from "../../src/shared/infrastructure/http/server";
+import {
+  createHttpApp,
+  IN_MEMORY_RATE_LIMIT_STORE,
+} from "../../src/shared/infrastructure/http/app";
 import { TimeClient } from "../../src/shared/infrastructure/http/time-client";
 import { WorkSessionClient } from "../../src/shared/infrastructure/http/work-session-client";
 import { UuidV4IdGenerator } from "../../src/shared/infrastructure/services/uuid-v4-id-generator";
@@ -978,7 +981,7 @@ export const buildHarness = async (): Promise<Harness> => {
     new TalentClient(baseUrl, TEST_TALENT_READ_KEY, TEST_TALENT_WRITE_KEY, UPSTREAM_TIMEOUT_MS),
   );
 
-  const app = await buildHttpApp();
+  const app = await createHttpApp({ rateLimitStore: IN_MEMORY_RATE_LIMIT_STORE });
   await app.ready();
 
   return {
