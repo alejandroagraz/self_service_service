@@ -163,9 +163,12 @@ export class TalentClient implements IEnpsClient {
         timeoutMs: this.timeoutMs,
       });
     } catch (error) {
+      // BJ-162 (F-1): sin `reason`. El mensaje de `fetchOnce` cita la URL, que lleva el id de la
+      // campaña; basta el paso, si es transitorio y el tipo de error.
       log.error("talent no pudo atender la llamada interna.", {
         step: SUBMIT_STEP,
-        reason: error instanceof UpstreamError ? error.message : undefined,
+        retryable: error instanceof UpstreamError ? error.retryable : undefined,
+        errorName: error instanceof Error ? error.name : undefined,
       });
       throw fail("SELF_UPSTREAM_UNAVAILABLE");
     }

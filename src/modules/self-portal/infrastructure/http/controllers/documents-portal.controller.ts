@@ -32,10 +32,11 @@ import { DownloadMyDocumentContentUseCase } from "../../../application/use-cases
 import { GetMyUploadPolicyUseCase } from "../../../application/use-cases/get-my-upload-policy.use-case";
 import { ListMyDocumentsUseCase } from "../../../application/use-cases/list-my-documents.use-case";
 import { UploadMyEvidenceUseCase } from "../../../application/use-cases/upload-my-evidence.use-case";
+import { isSafeFilename } from "../../../domain/policies/filename-safety.policy";
 import { rejectQueryParams, sendDocumentContent } from "./document-content-reply";
 
-/** Mismo patrón que documents valida tras decodificar (C9): 1–255, sin controles, `/` ni `\`. */
-const FILENAME_PATTERN = /^[^\u0000-\u001f/\\]{1,255}$/;
+/** Mismo patrón que documents valida tras decodificar (C9): 1–255, sin controles, DEL, `/` ni `\`. */
+const FILENAME_PATTERN = /^[^\u0000-\u001f\u007f/\\]{1,255}$/;
 /** Tope del valor CODIFICADO de `X-File-Name` (255 caracteres × hasta 4 bytes × 3 por `%XX`). */
 const MAX_ENCODED_FILENAME_LENGTH = 3_060;
 /** `type/subtype` (RFC 9110 token); los parámetros (`; charset=…`) se descartan. */
@@ -46,7 +47,10 @@ const toPageNumber = (value: string | undefined): number | undefined =>
 
 const fileNameIssue = (issue: string) => [{ field: "x-file-name", issue }];
 
-/** Decodifica `X-File-Name` (UTF-8 con `%`, C9) y aplica el mismo patrón que documents. */
+/**
+ * Decodifica `X-File-Name` (UTF-8 con `%`, C9) y aplica el mismo patrón que documents y la misma
+ * política de caracteres invisibles y bidi (BJ-079, `isSafeFilename`).
+ */
 const checkFileName = (encoded: string): void => {
   if (encoded.length === 0 || encoded.length > MAX_ENCODED_FILENAME_LENGTH) {
     throw fail(
@@ -66,7 +70,7 @@ const checkFileName = (encoded: string): void => {
       fileNameIssue("X-File-Name debe ir en UTF-8 codificado con %."),
     );
   }
-  if (!FILENAME_PATTERN.test(decoded)) {
+  if (!FILENAME_PATTERN.test(decoded) || !isSafeFilename(decoded)) {
     throw fail(
       "VALIDATION_FAILED",
       fileNameIssue("El nombre debe tener 1–255 caracteres, sin caracteres de control, / ni \\."),

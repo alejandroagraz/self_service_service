@@ -43,6 +43,7 @@ import { frameworkErrorHandler, registerErrorHandler } from "./error-handler";
 import { type DocumentStreamMetrics, HttpMetrics, METRICS_ROUTE } from "./metrics";
 import { rateLimitErrorResponse } from "./middlewares/rate-limit/ip-rate-limit";
 import { ipRateLimitKey } from "./middlewares/rate-limit/rate-limit-keys";
+import { isSensitiveRequest } from "./sensitive-routes";
 
 export const API_PREFIX = "/api/v1/self-service";
 
@@ -206,6 +207,10 @@ export const createHttpApp = async (deps: HttpAppDeps): Promise<FastifyInstance>
       log.warn("No se pudo registrar la métrica de la petición.", {
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+    // Ruta sensible (BJ-162, D-5 d: la participación eNPS): sin log `request`; la métrica se conserva.
+    if (isSensitiveRequest(request)) {
+      return;
     }
     log.info("request", {
       method: request.method,

@@ -13,6 +13,7 @@ import { failure } from "../../application/response.dto";
 import { isAppError, ServiceUnavailableError } from "../../errors/app-error";
 import { ERRORS, type ErrorDefinition } from "../../errors/error-catalog";
 import { childLogger } from "../../logger/logger";
+import { isSensitiveRequest, SENSITIVE_ROUTE_LABEL } from "./sensitive-routes";
 import { WindowedLog } from "../services/windowed-log";
 import { contextLogger } from "../services/winston-logger";
 
@@ -42,26 +43,31 @@ const sendNonDomainError = (
   request: FastifyRequest,
   reply: FastifyReply,
 ): FastifyReply => {
+  const sensitive = isSensitiveRequest(request);
   if (typeof error.statusCode === "number" && error.statusCode >= 400 && error.statusCode < 500) {
     const definition = CLIENT_ERROR_BY_STATUS.get(error.statusCode) ?? ERRORS.REQUEST_REJECTED;
-    log.debug("Petición rechazada por Fastify.", {
-      statusCode: error.statusCode,
-      fastifyCode: error.code,
-      fastifyMessage: error.message,
-      method: request.method,
-      url: request.url,
-    });
+    // Ruta sensible (BJ-162): un 4xx de Fastify (p. ej. JSON roto) no deja línea.
+    if (!sensitive) {
+      log.debug("Petición rechazada por Fastify.", {
+        statusCode: error.statusCode,
+        fastifyCode: error.code,
+        fastifyMessage: error.message,
+        method: request.method,
+        url: request.url,
+      });
+    }
     return reply
       .status(error.statusCode)
       .send(failure(error.statusCode, definition.code, definition.message, []));
   }
 
-  log.error("Error no controlado.", {
-    method: request.method,
-    url: request.url,
-    message: error.message,
-    stack: error.stack,
-  });
+  // Ruta sensible (BJ-162): sin URL, mensaje ni pila (cualquiera podría citar la ruta concreta).
+  log.error(
+    "Error no controlado.",
+    sensitive
+      ? { route: SENSITIVE_ROUTE_LABEL, method: request.method, errorCode: error.code ?? null }
+      : { method: request.method, url: request.url, message: error.message, stack: error.stack },
+  );
   return reply
     .status(ERRORS.INTERNAL.statusCode)
     .send(failure(ERRORS.INTERNAL.statusCode, ERRORS.INTERNAL.code, ERRORS.INTERNAL.message, []));
@@ -79,7 +85,16 @@ export const frameworkErrorHandler = (
 export const registerErrorHandler = (app: FastifyInstance): void => {
   app.setErrorHandler((error: FastifyError, request: FastifyRequest, reply: FastifyReply) => {
     if (isAppError(error)) {
-      if (!error.quiet) {
+      if (isSensitiveRequest(request)) {
+        // Ruta sensible (BJ-162): un 4xx no deja línea; un 5xx, solo la marca sin ruta ni detalles.
+        if (error.statusCode >= 500 && !error.quiet) {
+          log.warn("Petición rechazada.", {
+            route: SENSITIVE_ROUTE_LABEL,
+            method: request.method,
+            errorCode: error.code,
+          });
+        }
+      } else if (!error.quiet) {
         log.warn("Petición rechazada por regla de negocio.", {
           code: error.code,
           method: request.method,
@@ -101,6 +116,12 @@ export const registerErrorHandler = (app: FastifyInstance): void => {
   // La respuesta no refleja método ni URL: devolverlos convierte el 404 en un espejo de entrada
   // controlada por el cliente. El detalle queda del lado del servidor, en el log acotado.
   app.setNotFoundHandler((request: FastifyRequest, reply: FastifyReply) => {
+    // Ruta sensible (BJ-162; p. ej. con barra final): el 404 no deja línea con el identificador.
+    if (isSensitiveRequest(request)) {
+      return reply
+        .status(404)
+        .send(failure(404, ERRORS.ROUTE_NOT_FOUND.code, ERRORS.ROUTE_NOT_FOUND.message));
+    }
     const path = request.url.split("?", 1)[0]?.slice(0, NOT_FOUND_PATH_MAX_CHARS) ?? "";
     notFoundLog.record(`${request.method} ${path}`, { method: request.method, path });
     return reply

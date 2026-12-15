@@ -293,6 +293,38 @@ test("subida rechazada ANTES de llamar a documents: tamaño, tipo, nombre, codif
   assert.equal(h.upstream.documentsApiCalls.length, 0);
 });
 
+test("BJ-079: X-File-Name con bidi, invisibles o DEL → 422 sin llamar a documents; ZWJ/ZWNJ y acentos pasan", async () => {
+  const rejected = [
+    // U+202E (RIGHT-TO-LEFT OVERRIDE), el caso de evidencia del diseño.
+    "%E2%80%AE",
+    encodeURIComponent("factura\u202Egnp.exe"),
+    encodeURIComponent("a\u200Bb.png"),
+    encodeURIComponent("a\u2066b\u2069.png"),
+    encodeURIComponent("\uFEFFa.png"),
+    encodeURIComponent("a\u2028b.png"),
+    encodeURIComponent("a\u007Fb.png"),
+    encodeURIComponent("a\u0085b.png"),
+    encodeURIComponent("a\u{E0041}b.png"),
+  ];
+  for (const name of rejected) {
+    const res = await upload(PNG, { "x-file-name": name });
+    assert.equal(res.statusCode, 422, name);
+    assert.equal(res.json().code, "SSVCOM0001", name);
+    assert.equal(res.json().errors[0].field, "x-file-name", name);
+  }
+  assert.equal(h.upstream.documentsApiCalls.length, 0);
+
+  for (const name of [
+    "Recibo de pensión – ñandú.png",
+    "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645.png",
+    "familia \u{1F468}\u200D\u{1F469}\u200D\u{1F467}.png",
+  ]) {
+    const res = await upload(PNG, { "x-file-name": encodeURIComponent(name) });
+    assert.equal(res.statusCode, 201, name);
+  }
+  assert.equal(h.upstream.documentsApiCalls.length, 3);
+});
+
 test("C8: 20 subidas por minuto y usuario; la 21.ª → 429 SSVCOM0007; otro usuario no se ve afectado", async () => {
   const token = freshToken();
   for (let i = 0; i < 20; i += 1) {

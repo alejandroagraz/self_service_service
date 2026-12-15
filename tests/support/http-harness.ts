@@ -246,6 +246,8 @@ export interface UpstreamResponse {
 /** Respuesta del doble con retraso opcional antes de enviarse. */
 export interface DelayedUpstreamResponse extends UpstreamResponse {
   readonly delayMs?: number;
+  /** Corta la conexión sin responder (error de red en el cliente). Solo el doble de talent. */
+  readonly dropConnection?: boolean;
 }
 
 /** Plazo por intento del alta de excepción en los tests (producción: 8 s). */
@@ -567,6 +569,10 @@ const handleTalent = (
       typeof responses === "function"
         ? responses(decodeURIComponent(responsesMatch?.[1] ?? ""), parseBody(rawBody) ?? {})
         : responses;
+  }
+  if (response.dropConnection === true) {
+    req.socket.destroy();
+    return true;
   }
   const { delayMs } = response;
   if (delayMs !== undefined && delayMs > 0) {
