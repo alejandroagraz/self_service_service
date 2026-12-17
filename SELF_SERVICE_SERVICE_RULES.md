@@ -60,6 +60,10 @@ people** (único dueño del vínculo `userId↔empleado`) antes de consultar a l
 Las nueve claves (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
 el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se escriben en logs.
 
+## Saldo de vacaciones no autoritativo en v1.0 (MD-10, DEC-81)
+
+`vacationDaysAvailable` de `GET /self-service/me` (`self-portal.dto.ts`) se compone de la ruta interna `leave-balance` de people, cuya fila `absences.leave_balances` es **estática** en v1.0 (solo la escriben los seeds; no se descuenta al aprobar ni la alimenta el devengo LOTTT). El campo **no es autoritativo**: el SPA no lo muestra (`frontend_rrhh/src/core/config/leaveBalance.ts`) y ningún consumidor nuevo debe apoyarse en él hasta el Lote 8.2B (libro de movimientos en people). El contrato OpenAPI no cambia (hotfix solo de frontend en `release/v1.0`).
+
 ## Resiliencia de la composición
 
 - Fuente **PRIMARIA** de `/me/profile`: people. Si falla, el perfil falla (no hay empleado que
