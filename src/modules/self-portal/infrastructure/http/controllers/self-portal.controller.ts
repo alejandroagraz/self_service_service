@@ -33,6 +33,7 @@ import {
 import { AnswerShiftOverrunUseCase } from "../../../application/use-cases/answer-shift-overrun.use-case";
 import { DownloadMyPayslipContentUseCase } from "../../../application/use-cases/download-my-payslip-content.use-case";
 import { GetMyClockStatusUseCase } from "../../../application/use-cases/get-my-clock-status.use-case";
+import { GetMyCustomFieldsUseCase } from "../../../application/use-cases/get-my-custom-fields.use-case";
 import { GetMyMonthAbsencesUseCase } from "../../../application/use-cases/get-my-month-absences.use-case";
 import { GetMyProfileUseCase } from "../../../application/use-cases/get-my-profile.use-case";
 import { GetMyPunctualityUseCase } from "../../../application/use-cases/get-my-punctuality.use-case";
@@ -95,6 +96,23 @@ const singleQueryValue = (value: unknown): string | null | undefined => {
   return typeof value === "string" ? toOptionalString(value) : null;
 };
 
+/**
+ * Rutas sin query (`/me/custom-fields`): el empleado lo determina el servidor. Cualquier parámetro
+ * (p. ej. `employeeId`) → 422 `SSVCOM0001` sin llamar a ningún hermano.
+ */
+const rejectQuery = (request: FastifyRequest): void => {
+  const extraneous = Object.keys((request.query ?? {}) as object);
+  if (extraneous.length > 0) {
+    throw fail(
+      "VALIDATION_FAILED",
+      extraneous.map((field) => ({
+        field,
+        issue: "Parámetro no admitido: el empleado lo determina el servidor.",
+      })),
+    );
+  }
+};
+
 @singleton()
 export class SelfPortalController {
   constructor(
@@ -117,6 +135,8 @@ export class SelfPortalController {
     private readonly downloadMyPayslipContent: DownloadMyPayslipContentUseCase,
     @inject(AnswerShiftOverrunUseCase)
     private readonly answerShiftOverrunUseCase: AnswerShiftOverrunUseCase,
+    @inject(GetMyCustomFieldsUseCase)
+    private readonly getMyCustomFields: GetMyCustomFieldsUseCase,
   ) {}
 
   async profile(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
@@ -338,5 +358,19 @@ export class SelfPortalController {
     }
     const data = await this.getMyTeamStatus.execute(principal.tenantId, bearerOf(request), date);
     return reply.status(200).send(ok(data, "Estado del equipo obtenido con éxito."));
+  }
+
+  /**
+   * `GET /me/custom-fields` (Lote 8.1): campos `SELF` de la propia ficha. Sin query; `no-store`
+   * porque la respuesta lleva datos personales de la ficha.
+   */
+  async customFields(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
+    const principal = principalOf(request);
+    rejectQuery(request);
+    const data = await this.getMyCustomFields.execute(principal.tenantId, bearerOf(request));
+    return reply
+      .status(200)
+      .header("cache-control", "private, no-store")
+      .send(ok(data, "Campos personalizados obtenidos con éxito."));
   }
 }

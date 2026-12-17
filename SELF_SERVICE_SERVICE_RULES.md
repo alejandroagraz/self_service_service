@@ -35,6 +35,7 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | GET | `/api/v1/self-service/team/overtime-exceptions/:id/evidence/:documentId` | `team:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/me/enps` | `self_service:read` | people + talent (`enps/pending`, lectura) |
 | POST | `/api/v1/self-service/me/enps/:campaignId` | `self_service:punch` | people + talent (`enps/campaigns/:id/responses`, escritura) |
+| GET | `/api/v1/self-service/me/custom-fields` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-custom-fields`, clave de lectura del canal people, sin secreto nuevo; solo `visibility = SELF`, Lote 8.1) |
 
 Ruta de red interna (sin autenticación, como `/metrics`; **Traefik debe excluirla** porque cuelga del
 prefijo público): `GET /api/v1/self-service/docs/openapi.json`, el OpenAPI publicado (DEC-16 = A).

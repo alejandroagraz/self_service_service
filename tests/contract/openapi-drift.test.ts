@@ -911,6 +911,55 @@ test("Lote 6.1A: las respuestas reales de las seis rutas documentadas tienen la 
   assertShape(team.data.absentToday[0], teamData.absentToday.items as Json, "absentToday[]");
 });
 
+test("Lote 8.1: la respuesta real de /me/custom-fields tiene la forma documentada", async () => {
+  const route = `${API}/me/custom-fields`;
+  h.upstream.selfCustomFields = {
+    status: 200,
+    body: {
+      success: true,
+      data: {
+        items: [
+          { key: "apodo", label: "Apodo", type: "TEXT", value: "Anita", displayValue: "Anita" },
+          {
+            key: "idiomas",
+            label: "Idiomas",
+            type: "MULTI_SELECT",
+            value: ["es"],
+            displayValue: "Español",
+          },
+        ],
+      },
+    },
+  };
+  const res = await h.app.inject({
+    method: "GET",
+    url: route,
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = res.json() as { data: { items: unknown[] } };
+  const schema = okSchemaOf("GET", route);
+  assertShape(body, schema, route);
+  const dataSchema = (schema.properties as Record<string, Json>).data;
+  const itemSchema = ((dataSchema.properties as Record<string, Json>).items as Json).items as Json;
+  assert.equal(body.data.items.length, 2);
+  for (const item of body.data.items) {
+    assertShape(item, itemSchema, `${route}.items[]`);
+  }
+  assert.deepEqual([...((itemSchema.required ?? []) as string[])].sort(), [
+    "displayValue",
+    "key",
+    "label",
+    "type",
+    "value",
+  ]);
+  const valueSchema = (itemSchema.properties as Record<string, Json>).value;
+  assert.deepEqual(
+    (valueSchema.anyOf as Json[]).map((alternative) => alternative.type),
+    ["string", "number", "boolean", "array", "null"],
+  );
+});
+
 // ----- 4. Regresiones (único scope de prefijo: /api/v1/self-service) -----
 
 test("4a. regresión: con el validador de Fastify desactivado, una entrada inválida da 422 SSVCOM0001 (no 400)", async () => {

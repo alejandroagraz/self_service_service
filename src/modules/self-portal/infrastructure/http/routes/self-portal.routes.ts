@@ -3,8 +3,8 @@
  * Expuestas por Traefik y de cara al usuario autenticado. Cada una exige token válido (`authenticate`)
  * y el permiso correspondiente del catálogo de identity:
  *   - lecturas del propio empleado (`/me/profile`, `/me/clock-status`, `/me/payslips`,
- *     `/me/payslips/:payslipId/content`, `/me/celebrations`, `/me/absences`, `/me/punctuality`):
- *     `self_service:read`.
+ *     `/me/payslips/:payslipId/content`, `/me/celebrations`, `/me/absences`, `/me/punctuality`,
+ *     `/me/custom-fields`): `self_service:read`.
  *   - lectura de manager (`/me/team-status`): `team:read` (si falta, el preHandler responde 403).
  *   - escritura (`/me/clock-punch`, `/me/shift-overruns/:sessionId/answer`): `self_service:punch`.
  *
@@ -39,6 +39,7 @@ import {
   MyAbsenceRequestDto,
   MyAbsencesQueryDto,
   MyCelebrationsQueryDto,
+  MyCustomFieldsViewDto,
   MyMonthAbsenceDto,
   MyPayslipSummaryDto,
   MyPunctualityQueryDto,
@@ -346,5 +347,28 @@ export const registerSelfPortalRoutes = (app: FastifyInstance): void => {
       }),
     },
     (request, reply) => controller.teamStatus(request, reply),
+  );
+
+  app.get(
+    "/me/custom-fields",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "listMyCustomFields",
+        summary: "Campos personalizados visibles para el empleado autenticado (solo lectura).",
+        description:
+          "Lote 8.1 (D-8-10): solo las definiciones con visibility = SELF, no archivadas y con valor en la propia ficha, por position; los resuelve people (canal interno self-custom-fields), única autoridad de visibilidad. El empleado se resuelve en people con el token del usuario: sin ficha vinculada → 404 SSVSLF0001. Sin parámetros: cualquiera (p. ej. employeeId) → 422 SSVCOM0001. people caído o con una respuesta fuera de contrato → 503 SSVSLF0002. Cache-Control: private, no-store.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        response: { description: "Campos personalizados propios.", data: MyCustomFieldsViewDto },
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => controller.customFields(request, reply),
   );
 };
