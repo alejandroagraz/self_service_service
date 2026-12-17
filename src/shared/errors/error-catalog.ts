@@ -239,6 +239,25 @@ export const ERRORS = define({
     message: "El documento solicitado no existe.",
     statusCode: 404,
   },
+  // Lote 8.3B (brief común § 6.7): la entrega no es del empleado autenticado, no existe o no es
+  // visible (PENDING, REVOKED, FAILED; 404 o 410 de documents): no se distingue (anti-IDOR).
+  SELF_DELIVERY_NOT_FOUND: {
+    code: "SSVDOC0002",
+    message: "El documento recibido no existe.",
+    statusCode: 404,
+  },
+  // Contenido pedido antes de abrir la entrega (`read_at` vacío, C2-10): primero `POST …/open`.
+  SELF_DELIVERY_NOT_OPENED: {
+    code: "SSVDOC0003",
+    message: "Abra el documento recibido antes de descargarlo.",
+    statusCode: 409,
+  },
+  // Acuse sobre una entrega que no lo exige o que aún no se abrió (409 de documents; no se distinguen).
+  SELF_DELIVERY_ACK_NOT_ALLOWED: {
+    code: "SSVDOC0004",
+    message: "El documento recibido no admite acuse: no lo exige o aún no se ha abierto.",
+    statusCode: 409,
+  },
   // La evidencia supera el límite de subida del tenant (o el techo técnico de 25 MB). `errors` lleva
   // `{ field: "max_size_mb", issue: "<n>" }` tal como lo da documents.
   EVIDENCE_TOO_LARGE: {

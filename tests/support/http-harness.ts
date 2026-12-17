@@ -9,7 +9,8 @@
  *     (`/payroll/internal/payslips`), de absences (`/absences/internal/leave-balance`,
  *     `employee-month-absences` y `employee-requests`) y de documents
  *     (`/documents/internal/:id/content` y, desde el Lote 4.5A, `evidence`, `evidence/verify`,
- *     `upload-policy` y `employees/:id/documents`; más `evidence-access` de people) y de talent
+ *     `upload-policy` y `employees/:id/documents`; desde el Lote 8.3B, `employees/:id/deliveries…`; más
+ *     `evidence-access` de people) y de talent
  *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B) y de people interno
  *     (`/people/internal/self-custom-fields`, Lote 8.1). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
@@ -339,6 +340,12 @@ export interface UpstreamState {
     verify: UpstreamResponse | ((body: Record<string, unknown>) => UpstreamResponse);
     uploadPolicy: UpstreamResponse;
     employeeDocuments: UpstreamResponse;
+    /** Entregas del Lote 8.3B (`/internal/employees/:id/deliveries…`). */
+    deliveries: UpstreamResponse;
+    deliveryOpen: UpstreamResponse;
+    deliveryAcknowledge: UpstreamResponse;
+    /** `…/deliveries/:id/content`: con `pdf` y status 200 responde el binario; si no, JSON de error. */
+    deliveryContent: { status: number; pdf?: Buffer; headers?: Record<string, string> };
   };
   /** Peticiones recibidas en esas rutas (cabeceras de confianza y cuerpo CRUDO). */
   documentsApiCalls: DocumentsApiCall[];
@@ -465,6 +472,9 @@ const DOCUMENTS_INTERNAL = "/api/v1/documents/internal";
 const TALENT_PENDING_PATH = "/api/v1/talent/internal/enps/pending";
 const TALENT_RESPONSES_PATH = /^\/api\/v1\/talent\/internal\/enps\/campaigns\/([^/]+)\/responses$/;
 const EMPLOYEE_DOCUMENTS_PATH = /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/documents$/;
+const EMPLOYEE_DELIVERIES_PATH = /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/deliveries$/;
+const EMPLOYEE_DELIVERY_ACTION_PATH =
+  /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/deliveries\/([^/]+)\/(open|acknowledge|content)$/;
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -514,7 +524,9 @@ const handleDocumentsApi = (
   rawBody: Buffer,
 ): boolean => {
   const route = `${req.method ?? "GET"} ${url.pathname}`;
+  const deliveryAction = EMPLOYEE_DELIVERY_ACTION_PATH.exec(url.pathname)?.[3];
   let response: UpstreamResponse | undefined;
+  let pdf: { status: number; pdf?: Buffer; headers?: Record<string, string> } | undefined;
   if (route === `POST ${DOCUMENTS_INTERNAL}/evidence`) {
     response = state.documentsApi.evidence;
   } else if (route === `POST ${DOCUMENTS_INTERNAL}/evidence/verify`) {
@@ -525,8 +537,16 @@ const handleDocumentsApi = (
     response = state.documentsApi.uploadPolicy;
   } else if (req.method === "GET" && EMPLOYEE_DOCUMENTS_PATH.test(url.pathname)) {
     response = state.documentsApi.employeeDocuments;
+  } else if (req.method === "GET" && EMPLOYEE_DELIVERIES_PATH.test(url.pathname)) {
+    response = state.documentsApi.deliveries;
+  } else if (req.method === "POST" && deliveryAction === "open") {
+    response = state.documentsApi.deliveryOpen;
+  } else if (req.method === "POST" && deliveryAction === "acknowledge") {
+    response = state.documentsApi.deliveryAcknowledge;
+  } else if (req.method === "GET" && deliveryAction === "content") {
+    pdf = state.documentsApi.deliveryContent;
   }
-  if (response === undefined) {
+  if (response === undefined && pdf === undefined) {
     return false;
   }
   state.documentsApiCalls.push({
@@ -543,7 +563,22 @@ const handleDocumentsApi = (
     authorization: headerOf(req, "authorization"),
     body: rawBody,
   });
-  send(res, response.status, response.body);
+  if (pdf !== undefined) {
+    if (pdf.status === 200 && pdf.pdf !== undefined) {
+      res.writeHead(200, {
+        "content-type": "application/pdf",
+        "content-length": String(pdf.pdf.length),
+        ...pdf.headers,
+      });
+      res.end(pdf.pdf);
+    } else {
+      send(res, pdf.status, { success: false, code: "DOCDST0000", data: null });
+    }
+    return true;
+  }
+  if (response !== undefined) {
+    send(res, response.status, response.body);
+  }
   return true;
 };
 
@@ -935,6 +970,10 @@ export const buildHarness = async (): Promise<Harness> => {
       verify: UNAVAILABLE,
       uploadPolicy: UNAVAILABLE,
       employeeDocuments: UNAVAILABLE,
+      deliveries: UNAVAILABLE,
+      deliveryOpen: UNAVAILABLE,
+      deliveryAcknowledge: UNAVAILABLE,
+      deliveryContent: { status: 503 },
     },
     documentsApiCalls: [],
     evidenceAccess: UNAVAILABLE,

@@ -9,6 +9,9 @@
  *   - ESCRITURA (`documentsUploadKey`): subida de evidencias (`/internal/evidence`) y su verificación
  *     (`/internal/evidence/verify`).
  *
+ * Entregas de distribuciones documentales (Lote 8.3B, D-8.3-9, brief común § 6.7): la lista y el
+ * contenido van con la clave de LECTURA; la clave de ESCRITURA se usa SOLO en `open` y `acknowledge`.
+ *
  * El `employeeId` lo resuelve SIEMPRE el caso de uso (perfil de people o dueño confirmado por people en
  * las evidencias); nunca llega del cliente (C10).
  *
@@ -56,6 +59,8 @@ export interface DocumentContentStream {
 export interface ContentErrorKeys {
   readonly notFound: ErrorKey;
   readonly pending: ErrorKey;
+  /** 410 de documents (recurso que dejó de existir). Sin él, un 410 es un status no previsto (503). */
+  readonly gone?: ErrorKey;
 }
 
 /**
@@ -153,6 +158,49 @@ export interface EvidenceVerification {
   readonly invalid: readonly string[];
 }
 
+// ───────────────────────────── Entregas (Lote 8.3B, brief común § 6.7) ─────────────────────────────
+
+/** Estados de una entrega que el empleado puede ver (documents oculta PENDING, REVOKED y FAILED). */
+export const VISIBLE_DELIVERY_STATUSES = ["DELIVERED", "READ", "ACKNOWLEDGED"] as const;
+export type VisibleDeliveryStatus = (typeof VISIBLE_DELIVERY_STATUSES)[number];
+
+/** Estados posibles tras `open` (ya abierta: `read_at` fijado). */
+export const OPENED_DELIVERY_STATUSES = ["READ", "ACKNOWLEDGED"] as const;
+export type OpenedDeliveryStatus = (typeof OPENED_DELIVERY_STATUSES)[number];
+
+/** Una entrega recibida por el empleado (`GET /internal/employees/:id/deliveries`). */
+export interface EmployeeDelivery {
+  readonly id: string;
+  readonly distributionId: string;
+  /** Título y mensaje los ve el propio empleado; el BFF NUNCA los registra. */
+  readonly title: string;
+  readonly message: string | null;
+  readonly requiresAcknowledgment: boolean;
+  readonly status: VisibleDeliveryStatus;
+  readonly deliveredAt: Date | null;
+  readonly readAt: Date | null;
+  readonly acknowledgedAt: Date | null;
+  readonly hasDocument: boolean;
+  readonly fileName: string | null;
+}
+
+export interface EmployeeDeliveriesQuery {
+  readonly page?: number;
+}
+
+export interface EmployeeDeliveriesPage {
+  readonly items: readonly EmployeeDelivery[];
+  readonly meta: DocumentsPageMeta;
+}
+
+/** Estado de una entrega tras `open` o `acknowledge`. */
+export interface DeliveryState {
+  readonly id: string;
+  readonly status: OpenedDeliveryStatus;
+  readonly readAt: Date;
+  readonly acknowledgedAt: Date | null;
+}
+
 export interface IDocumentsClient {
   /**
    * `GET /internal/:id/content` con `x-employee-id` (C7). 404 → `errors.notFound`, 409 →
@@ -193,4 +241,32 @@ export interface IDocumentsClient {
     caller: DocumentsCaller,
     documentIds: readonly string[],
   ): Promise<EvidenceVerification>;
+
+  /**
+   * `GET /internal/employees/:employeeId/deliveries?page=` (LECTURA). Solo entregas visibles del
+   * empleado (`DELIVERED|READ|ACKNOWLEDGED`).
+   */
+  listEmployeeDeliveries(
+    caller: DocumentsCaller,
+    query: EmployeeDeliveriesQuery,
+  ): Promise<EmployeeDeliveriesPage>;
+
+  /**
+   * `POST /internal/employees/:employeeId/deliveries/:id/open` (ESCRITURA, idempotente en documents:
+   * solo la primera vez fija `read_at`). 404/410 → `SELF_DELIVERY_NOT_FOUND`; el resto → 503.
+   */
+  openDelivery(caller: DocumentsCaller, deliveryId: string): Promise<DeliveryState>;
+
+  /**
+   * `GET /internal/employees/:employeeId/deliveries/:id/content` (LECTURA), en stream como
+   * `openContent`. 404/410 → `SELF_DELIVERY_NOT_FOUND`; 409 (sin abrir) → `SELF_DELIVERY_NOT_OPENED`.
+   */
+  openDeliveryContent(caller: DocumentsCaller, deliveryId: string): Promise<DocumentContentStream>;
+
+  /**
+   * `POST /internal/employees/:employeeId/deliveries/:id/acknowledge` (ESCRITURA, idempotente).
+   * 404/410 → `SELF_DELIVERY_NOT_FOUND`; 409 (no exige acuse o aún sin abrir) →
+   * `SELF_DELIVERY_ACK_NOT_ALLOWED`; el resto → 503.
+   */
+  acknowledgeDelivery(caller: DocumentsCaller, deliveryId: string): Promise<DeliveryState>;
 }
