@@ -1,0 +1,181 @@
+# =====================================================================================================
+# PLANTILLA — build-release.yml (Fase 8, DEC-81: D-8-1 + D-8-18, guardian C-1)
+#
+# Fase 8 Bloque A (DEC-81, 2026-12-16). Renderizado desde docs/audit/design/bloque-a/build-release.yml; vive en
+# `release/v1.0` de cada repo de aplicación (los 7 backends y frontend_rrhh), con los mismos marcadores
+# que `build-testing.yml` (`fibex-rrhh-self-service`, `true`). Fuente de plantillas de Testing:
+# `devops-dokploy-testing/workflows/` (fuera de los 9 repos): sincronizar allí cuando se apruebe.
+#
+# Qué hace:
+#   push a `release/**` (o lanzamiento manual sobre una rama `release/**`) → build multi-stage
+#   (`--target runtime`) y, en backends, imagen de seed (`--target build`) → push a GHCR con tags
+#   `rc-<sha12>` y `rc-<sha12>-seed`. NADA MÁS:
+#     - NO publica `testing`, `testing-seed`, `develop` ni `sha-*` (no pisa lo que despliega Testing ni
+#       entra en la rotación de la retención de `build-testing.yml`, que solo borra versiones cuyos tags
+#       son TODOS `sha-*`: los `rc-*` se conservan siempre).
+#     - NO dispara `deploy-testing.yml` (no hay job `deploy` ni usa INFRA_DISPATCH_TOKEN).
+#     - NO ejecuta retención.
+#   La etiqueta de release definitiva (`v1.0.0-rc.N`, `v1.0.0`) NO la pone este workflow: se aplica a
+#   mano con `docker buildx imagetools create` sobre el digest validado (Runbook 08 § 2.4), sin rebuild.
+#
+# Comprobación de revision (C-1): la imagen lleva `org.opencontainers.image.revision = github.sha`
+# (cabeza de la rama release en el push). Para rc.1 NO se usa este workflow: rc.1 son los digests de
+# 7.2B ya publicados por `build-testing.yml` (revision = SHA de develop de la línea base). Para rc.2+,
+# revision = cabeza de `release/v1.0` en el momento del build.
+#
+# Supply chain (bloque-a-guardian.md C-F): cada `uses:` va fijado por SHA de commit (resuelto el
+# 2026-12-16 con `gh api repos/<action>/git/ref/tags/<vN>`); el comentario indica la versión mayor.
+# Tras el Go-Live, purgar a mano los `rc-*` superados (presupuesto de 2 GB de GHCR); NUNCA borrar `v*`.
+#
+# Contexto de build: el commit que añade este fichero añade también `.github/` a `.dockerignore`
+# (hoy NINGÚN repo de app lo excluye y todos hacen `COPY . .` en la stage `build`), para que cambios en
+# workflows no alteren el contexto de las imágenes.
+# =====================================================================================================
+name: build-release
+
+on:
+  push:
+    branches: ["release/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Un build por rama de release a la vez; un push nuevo cancela el anterior aún en curso.
+concurrency:
+  group: build-release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: fibex-rrhh-self-service
+  SEED_SUPPORTED: "true"
+  VITE_API_BASE_URL: /api/v1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Guarda: el lanzamiento manual solo se admite sobre una rama release/**.
+      - name: Guarda de rama
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF}" in
+            refs/heads/release/*) ;;
+            *) echo "::error::build-release solo se ejecuta sobre ramas release/** (ref=${GITHUB_REF})"; exit 1 ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Variables
+        id: vars
+        shell: bash
+        run: |
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${REGISTRY}/${owner}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "created=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+          echo "branch=${GITHUB_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login a GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Caché propia (scope `-release`): nunca se mezcla con la de develop.
+      - name: Build & push (runtime)
+        id: runtime
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            VITE_API_BASE_URL=${{ env.VITE_API_BASE_URL }}
+          tags: |
+            ${{ steps.vars.outputs.image }}:rc-${{ steps.vars.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE_NAME }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=rc-${{ steps.vars.outputs.short_sha }}
+            org.opencontainers.image.created=${{ steps.vars.outputs.created }}
+            org.opencontainers.image.ref.name=${{ steps.vars.outputs.branch }}
+          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}-release
+          cache-to: type=gha,scope=${{ env.IMAGE_NAME }}-release,mode=max
+
+      # Imagen de seed del candidato (la necesita la ventana de Testing congelado, guardian N-1).
+      - name: Build & push (seed)
+        id: seed
+        if: ${{ env.SEED_SUPPORTED == 'true' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: build
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.vars.outputs.image }}:rc-${{ steps.vars.outputs.short_sha }}-seed
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE_NAME }}-seed
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=rc-${{ steps.vars.outputs.short_sha }}-seed
+          cache-from: |
+            type=gha,scope=${{ env.IMAGE_NAME }}-release
+            type=gha,scope=${{ env.IMAGE_NAME }}-release-seed
+          cache-to: type=gha,scope=${{ env.IMAGE_NAME }}-release-seed,mode=max
+
+      # Verificación inmediata: la revision publicada = SHA del commit construido (Runbook 08 § 2.1),
+      # en la imagen de runtime y, en backends, también en la de seed (bloque-a-guardian.md C-E).
+      - name: Verificar revision OCI
+        shell: bash
+        env:
+          IMAGE: ${{ steps.vars.outputs.image }}
+          DIGEST: ${{ steps.runtime.outputs.digest }}
+          SEED_DIGEST: ${{ steps.seed.outputs.digest }}
+        run: |
+          set -euo pipefail
+          check() {
+            local rev
+            rev="$(docker buildx imagetools inspect "${IMAGE}@$1" --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}')"
+            if [ "${rev}" != "${GITHUB_SHA}" ]; then
+              echo "::error::revision OCI de $2 (${rev}) != ${GITHUB_SHA}"; exit 1
+            fi
+          }
+          check "${DIGEST}" runtime
+          if [ "${SEED_SUPPORTED}" = "true" ]; then check "${SEED_DIGEST}" seed; fi
+
+      - name: Resumen
+        shell: bash
+        # Sin interpolar outputs dentro de `run:` (bloque-a-guardian-2.md N-3): todo entra por `env:`.
+        env:
+          BRANCH: ${{ steps.vars.outputs.branch }}
+          IMAGE: ${{ steps.vars.outputs.image }}
+          SHORT_SHA: ${{ steps.vars.outputs.short_sha }}
+          DIGEST: ${{ steps.runtime.outputs.digest }}
+          SEED_DIGEST: ${{ steps.seed.outputs.digest }}
+        run: |
+          {
+            echo "### Candidato de release publicado (sin despliegue)"
+            echo "- Rama: \`${BRANCH}\` @ \`${GITHUB_SHA}\`"
+            echo "- \`${IMAGE}:rc-${SHORT_SHA}\` → \`${DIGEST}\`"
+            if [ "${SEED_SUPPORTED}" = "true" ]; then
+              echo "- \`${IMAGE}:rc-${SHORT_SHA}-seed\` → \`${SEED_DIGEST}\`"
+            fi
+            echo "- Siguiente paso: Runbook 08 § 1.5/§ 1.6 con estos digests (ventana de Testing congelado)."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -7,3 +7,5 @@ dist
 *.log
 coverage
 .DS_Store
+# Fase 8 Bloque A (C-1): los workflows no forman parte del contexto de build de las imágenes.
+.github/
