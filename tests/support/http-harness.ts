@@ -10,7 +10,8 @@
  *     `employee-month-absences` y `employee-requests`) y de documents
  *     (`/documents/internal/:id/content` y, desde el Lote 4.5A, `evidence`, `evidence/verify`,
  *     `upload-policy` y `employees/:id/documents`; más `evidence-access` de people) y de talent
- *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B). Los clientes REALES (`IdentityClient`, `PeopleClient`,
+ *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B) y de people interno
+ *     (`/people/internal/self-custom-fields`, Lote 8.1). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
  *     hablan por red, así que también se prueban su parseo y su mapeo de errores, sin depender de los
  *     servicios reales (que otros agentes están ampliando).
@@ -353,6 +354,19 @@ export interface UpstreamState {
   };
   /** Peticiones recibidas en el canal eNPS de talent (cabeceras de confianza, query y cuerpo crudo). */
   talentCalls: TalentCall[];
+  /** Respuesta de people `GET /people/internal/self-custom-fields` (Lote 8.1). */
+  selfCustomFields: UpstreamResponse;
+  /** Peticiones recibidas en esa ruta (cabeceras de confianza y query). */
+  selfCustomFieldsCalls: PeopleInternalCall[];
+}
+
+export interface PeopleInternalCall {
+  readonly path: string;
+  readonly query: Readonly<Record<string, string>>;
+  readonly tenantId: string | undefined;
+  readonly serviceName: string | undefined;
+  readonly apiKey: string | undefined;
+  readonly authorization: string | undefined;
 }
 
 export interface TalentCall {
@@ -762,6 +776,18 @@ const handle = (
     });
     return;
   }
+  if (url.pathname === "/api/v1/people/internal/self-custom-fields") {
+    state.selfCustomFieldsCalls.push({
+      path: url.pathname,
+      query: Object.fromEntries(url.searchParams.entries()),
+      tenantId: headerOf(req, "x-tenant-id"),
+      serviceName: headerOf(req, "x-service-name"),
+      apiKey: headerOf(req, "x-internal-api-key"),
+      authorization: headerOf(req, "authorization"),
+    });
+    send(res, state.selfCustomFields.status, state.selfCustomFields.body);
+    return;
+  }
   if (url.pathname === "/api/v1/absences/internal/leave-balance") {
     send(res, 200, {
       success: true,
@@ -914,6 +940,8 @@ export const buildHarness = async (): Promise<Harness> => {
     evidenceAccess: UNAVAILABLE,
     talent: { pending: UNAVAILABLE, responses: UNAVAILABLE },
     talentCalls: [],
+    selfCustomFields: { status: 200, body: { success: true, data: { items: [] } } },
+    selfCustomFieldsCalls: [],
   };
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];

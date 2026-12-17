@@ -4,6 +4,7 @@
  *
  * `GET {PEOPLE_INTERNAL_URL}/api/v1/people/internal/celebrations?windowDays=<n>`
  * `GET {PEOPLE_INTERNAL_URL}/api/v1/people/internal/team-status?managerEmployeeId=<id>&date=<AAAA-MM-DD>`
+ * `GET {PEOPLE_INTERNAL_URL}/api/v1/people/internal/self-custom-fields?employeeId=<id>` (Lote 8.1)
  *   x-service-name: self-service
  *   x-internal-api-key: <clave per-caller de lectura de self-service>
  *   x-tenant-id: <tenantId del principal verificado>
@@ -13,14 +14,23 @@
  * (`{ data }`). Cualquier fallo (contrato, 4xx, 5xx, red, timeout, cuerpo ilegible) se traduce a
  * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario, y un 401/403 aquí sería un error de despliegue
  * (clave de lectura mal provista), no del colaborador. La clave NUNCA se escribe en logs ni errores.
+ *
+ * `self-custom-fields` se valida con esquema ESTRICTO (a diferencia de las celebraciones, que descartan
+ * filas sueltas): una sola fila fuera de contrato invalida la respuesta entera (→ 503), porque son datos
+ * de la propia ficha y mostrar una lista incompleta en silencio sería peor que el error. Los valores de
+ * los campos NUNCA se escriben en logs ni en errores: solo el status de people.
  */
-import type {
-  AbsentTeamMemberDto,
-  CelebrationDto,
-  CelebrationType,
-  IPeopleInternalClient,
-  TeamMemberDto,
-  TeamStatusDto,
+import {
+  CUSTOM_FIELD_TYPES,
+  type AbsentTeamMemberDto,
+  type CelebrationDto,
+  type CelebrationType,
+  type CustomFieldType,
+  type CustomFieldValue,
+  type IPeopleInternalClient,
+  type SelfCustomFieldDto,
+  type TeamMemberDto,
+  type TeamStatusDto,
 } from "../../../modules/self-portal/application/ports/people-internal-client.port";
 import { fail } from "../../errors/app-error";
 import { childLogger } from "../../logger/logger";
@@ -39,6 +49,7 @@ const log = childLogger("people-internal-client");
 const SERVICE_SLUG = "self-service";
 const CELEBRATIONS_PATH = "/api/v1/people/internal/celebrations";
 const TEAM_STATUS_PATH = "/api/v1/people/internal/team-status";
+const SELF_CUSTOM_FIELDS_PATH = "/api/v1/people/internal/self-custom-fields";
 
 const CELEBRATION_TYPES: readonly CelebrationType[] = ["BIRTHDAY", "WORK_ANNIVERSARY"];
 
@@ -139,6 +150,72 @@ const parseTeamStatus = (
   };
 };
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+const asCustomFieldType = (value: unknown): CustomFieldType | null =>
+  typeof value === "string" && (CUSTOM_FIELD_TYPES as readonly string[]).includes(value)
+    ? (value as CustomFieldType)
+    : null;
+
+/**
+ * ¿`value` tiene la forma que exige su `type` (brief § 4.1)? `null` se admite (el tipo compartido
+ * `CustomFieldValue` lo incluye), aunque people solo devuelve campos con valor.
+ */
+const isValueOfType = (type: CustomFieldType, value: unknown): value is CustomFieldValue => {
+  if (value === null) {
+    return true;
+  }
+  switch (type) {
+    case "TEXT":
+    case "LONG_TEXT":
+    case "SELECT":
+      return typeof value === "string";
+    case "DATE":
+      return typeof value === "string" && DATE_ONLY.test(value);
+    case "NUMBER":
+      return typeof value === "number" && Number.isFinite(value);
+    case "BOOLEAN":
+      return typeof value === "boolean";
+    case "MULTI_SELECT":
+      return Array.isArray(value) && value.every((option) => typeof option === "string");
+  }
+};
+
+/**
+ * Mapea una fila a `SelfCustomFieldDto` proyectando SOLO los cinco campos del contrato (cualquier otro
+ * que traiga people no se reenvía), o `null` si la fila no cumple el contrato.
+ */
+const parseSelfCustomField = (raw: unknown): SelfCustomFieldDto | null => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  const key = asString(r.key);
+  const label = asString(r.label);
+  const type = asCustomFieldType(r.type);
+  if (key === null || label === null || type === null || typeof r.displayValue !== "string") {
+    return null;
+  }
+  if (!("value" in r) || !isValueOfType(type, r.value)) {
+    return null;
+  }
+  const value = Array.isArray(r.value) ? [...(r.value as string[])] : r.value;
+  return { key, label, type, value, displayValue: r.displayValue };
+};
+
+/** Mapea el envelope `{ items }` entero, o `null` si CUALQUIER fila incumple el contrato. */
+const parseSelfCustomFields = (data: unknown): readonly SelfCustomFieldDto[] | null => {
+  if (typeof data !== "object" || data === null) {
+    return null;
+  }
+  const items = (data as Record<string, unknown>).items;
+  if (!Array.isArray(items)) {
+    return null;
+  }
+  const parsed = items.map(parseSelfCustomField);
+  return parsed.every((item): item is SelfCustomFieldDto => item !== null) ? parsed : null;
+};
+
 export class PeopleInternalClient implements IPeopleInternalClient {
   private readonly baseUrl: string;
 
@@ -225,6 +302,47 @@ export class PeopleInternalClient implements IPeopleInternalClient {
       });
     } catch (error) {
       log.error("people no pudo devolver el estado del equipo.", {
+        status: error instanceof UpstreamError ? error.status : undefined,
+      });
+      throw fail("SELF_UPSTREAM_UNAVAILABLE");
+    }
+  }
+
+  async getSelfCustomFields(
+    tenantId: string,
+    employeeId: string,
+  ): Promise<readonly SelfCustomFieldDto[]> {
+    const url =
+      `${this.baseUrl}${SELF_CUSTOM_FIELDS_PATH}` + `?employeeId=${encodeURIComponent(employeeId)}`;
+    try {
+      return await withTransientRetry(rootLogger(), "people:getSelfCustomFields", async () => {
+        const response = await fetchOnce({
+          url,
+          method: "GET",
+          headers: {
+            "x-service-name": SERVICE_SLUG,
+            "x-internal-api-key": this.internalApiKey,
+            "x-tenant-id": tenantId,
+          },
+          timeoutMs: this.timeoutMs,
+        });
+        if (response.status === 200) {
+          const body = (await safeJson(response)) as { data?: unknown } | null;
+          const fields = parseSelfCustomFields(body?.data);
+          if (fields === null) {
+            // Sin el cuerpo ni la fila en el mensaje: llevaría valores de campos personalizados.
+            throw new UpstreamError("people devolvió campos personalizados ilegibles.", false, 200);
+          }
+          return fields;
+        }
+        throw new UpstreamError(
+          `people respondió ${String(response.status)} en /internal/self-custom-fields.`,
+          isRetryableStatus(response.status),
+          response.status,
+        );
+      });
+    } catch (error) {
+      log.error("people no pudo devolver los campos personalizados del empleado.", {
         status: error instanceof UpstreamError ? error.status : undefined,
       });
       throw fail("SELF_UPSTREAM_UNAVAILABLE");

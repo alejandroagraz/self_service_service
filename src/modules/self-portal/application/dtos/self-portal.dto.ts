@@ -1,4 +1,5 @@
 import {
+  Allow,
   IsArray,
   IsBoolean,
   IsIn,
@@ -12,6 +13,7 @@ import {
   MaxLength,
   Min,
 } from "class-validator";
+import { JSONSchema } from "class-validator-jsonschema";
 
 import { Doc } from "../../../../shared/application/dto-docs";
 import {
@@ -24,6 +26,7 @@ import {
   type OverrunAnswer,
   type SessionStatus,
 } from "../../domain/services/clock-status";
+import { CUSTOM_FIELD_TYPES, type CustomFieldType } from "../ports/people-internal-client.port";
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const HH_MM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -717,4 +720,49 @@ export class MyTeamStatusQueryDto {
   @Matches(DATE_PATTERN)
   @Doc({ description: "AAAA-MM-DD (fecha de calendario real). Sin ella, hoy (UTC)." })
   date?: string;
+}
+
+/**
+ * Campo personalizado del propio empleado (`GET /me/custom-fields`, Lote 8.1, D-8-10). Clase de
+ * RESPUESTA (doc. OpenAPI): solo campos `visibility = SELF` con valor, tal como los resuelve people.
+ */
+export class MyCustomFieldDto {
+  @IsString()
+  @Doc({ description: "Clave estable de la definición del campo." })
+  readonly key!: string;
+
+  @IsString()
+  readonly label!: string;
+
+  @IsIn(CUSTOM_FIELD_TYPES as unknown as string[])
+  readonly type!: CustomFieldType;
+
+  // `@Allow` registra la propiedad (requerida) sin derivar tipo; el esquema lo fija `@JSONSchema`
+  // (unión que `Doc` no expresa). Un solo `JSONSchema` en la propiedad: no lleva `@Doc`.
+  @Allow()
+  @JSONSchema({
+    description:
+      "Valor tipado según type: TEXT, LONG_TEXT y SELECT → texto; DATE → AAAA-MM-DD; NUMBER → número; BOOLEAN → booleano; MULTI_SELECT → lista de valores de opción.",
+    anyOf: [
+      { type: "string" },
+      { type: "number" },
+      { type: "boolean" },
+      { type: "array", items: { type: "string" } },
+      { type: "null" },
+    ],
+  })
+  readonly value!: string | number | boolean | readonly string[] | null;
+
+  @IsString()
+  @Doc({
+    description:
+      "Texto para mostrar resuelto por people: etiquetas de opción unidas por «, » (SELECT/MULTI_SELECT), «Sí»/«No» (BOOLEAN), fecha ISO (DATE) o el texto.",
+  })
+  readonly displayValue!: string;
+}
+
+/** Campos personalizados visibles para el propio empleado (`GET /me/custom-fields`). */
+export class MyCustomFieldsViewDto {
+  @Doc({ nested: () => MyCustomFieldDto, each: true })
+  readonly items!: readonly MyCustomFieldDto[];
 }

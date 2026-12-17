@@ -12,6 +12,9 @@
  *   `GET /me/celebrations`.
  * - `getTeamStatus`: estado del equipo del manager hoy (quién no fichó / quién está ausente). PRIMARIO
  *   de `GET /me/team-status`.
+ * - `getSelfCustomFields`: campos personalizados `visibility = SELF` con valor de UNA ficha (Lote 8.1,
+ *   D-8-10, brief § 4.7). PRIMARIO de `GET /me/custom-fields`. El `employeeId` lo resuelve SIEMPRE el
+ *   BFF vía people (`/employees/me` con el token del usuario), nunca llega del cliente.
  *
  * Cualquier fallo (contrato, 4xx, 5xx, red, timeout, cuerpo ilegible) se traduce a
  * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario. La clave NUNCA se escribe en logs ni errores.
@@ -59,9 +62,37 @@ export interface TeamStatusDto {
   readonly absentToday: readonly AbsentTeamMemberDto[];
 }
 
+/** Tipos de campo personalizado de people (brief Lote 8.1 § 4.1). */
+export const CUSTOM_FIELD_TYPES = [
+  "TEXT",
+  "LONG_TEXT",
+  "NUMBER",
+  "DATE",
+  "BOOLEAN",
+  "SELECT",
+  "MULTI_SELECT",
+] as const;
+
+export type CustomFieldType = (typeof CUSTOM_FIELD_TYPES)[number];
+
+/** Valor tipado: DATE = `AAAA-MM-DD`; NUMBER = número; MULTI_SELECT = lista de valores de opción. */
+export type CustomFieldValue = string | number | boolean | readonly string[] | null;
+
+/** Campo personalizado visible para el propio empleado (`visibility = SELF`), con su valor. */
+export interface SelfCustomFieldDto {
+  readonly key: string;
+  readonly label: string;
+  readonly type: CustomFieldType;
+  readonly value: CustomFieldValue;
+  /** Texto para mostrar resuelto por people (etiquetas de opción, «Sí»/«No», fecha ISO, texto). */
+  readonly displayValue: string;
+}
+
 export interface IPeopleInternalClient {
   /** `windowDays` opcional: si se omite, `people` aplica su default (30 días). */
   getCelebrations(tenantId: string, windowDays?: number): Promise<readonly CelebrationDto[]>;
   /** `date` en formato `AAAA-MM-DD` (obligatorio para el contrato interno de `people`). */
   getTeamStatus(tenantId: string, managerEmployeeId: string, date: string): Promise<TeamStatusDto>;
+  /** Campos `SELF` con valor de la ficha `employeeId`, en el orden (`position`) que fija people. */
+  getSelfCustomFields(tenantId: string, employeeId: string): Promise<readonly SelfCustomFieldDto[]>;
 }
