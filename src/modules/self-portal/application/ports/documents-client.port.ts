@@ -12,6 +12,9 @@
  * Entregas de distribuciones documentales (Lote 8.3B, D-8.3-9, brief común § 6.7): la lista y el
  * contenido van con la clave de LECTURA; la clave de ESCRITURA se usa SOLO en `open` y `acknowledge`.
  *
+ * Firma electrónica (Lote 8.4A, brief común § 2.3): LECTURA para la bandeja, el detalle y las dos
+ * descargas; ESCRITURA para `open`, `step-up`, `sign`, `approve` y `decline`.
+ *
  * El `employeeId` lo resuelve SIEMPRE el caso de uso (perfil de people o dueño confirmado por people en
  * las evidencias); nunca llega del cliente (C10).
  *
@@ -201,6 +204,124 @@ export interface DeliveryState {
   readonly acknowledgedAt: Date | null;
 }
 
+// ───────────────────────────── Firma electrónica (Lote 8.4A, brief común § 2.3 y § 2.6) ─────────────────────────────
+
+/** Bandeja de firma: pendientes (en curso) o historial (terminadas). */
+export const SIGNATURE_SCOPES = ["pending", "history"] as const;
+export type SignatureScope = (typeof SIGNATURE_SCOPES)[number];
+
+export const SIGNATURE_SIGNER_ROLES = ["SIGNER", "APPROVER", "CC"] as const;
+export type SignatureSignerRole = (typeof SIGNATURE_SIGNER_ROLES)[number];
+
+/** Estados del firmante (brief común § 4). */
+export const SIGNATURE_SIGNER_STATUSES = [
+  "WAITING",
+  "PENDING",
+  "VIEWED",
+  "SIGNED",
+  "APPROVED",
+  "DECLINED",
+  "SKIPPED",
+  "NOTIFIED",
+  "LOCKED",
+] as const;
+export type SignatureSignerStatus = (typeof SIGNATURE_SIGNER_STATUSES)[number];
+
+/** Estados (efectivos) de la solicitud (brief común § 4). */
+export const SIGNATURE_REQUEST_STATUSES = [
+  "IN_PROGRESS",
+  "COMPLETING",
+  "COMPLETED",
+  "DECLINED",
+  "VOIDED",
+  "EXPIRED",
+  "SEAL_FAILED",
+] as const;
+export type SignatureRequestStatus = (typeof SIGNATURE_REQUEST_STATUSES)[number];
+
+export const SIGNATURE_ROUTINGS = ["SEQUENTIAL", "PARALLEL"] as const;
+export type SignatureRouting = (typeof SIGNATURE_ROUTINGS)[number];
+
+/** Catálogo cerrado de motivos de rechazo (brief común § 5.1). */
+export const SIGNATURE_DECLINE_REASONS = [
+  "CONTENT_DISAGREEMENT",
+  "WRONG_RECIPIENT",
+  "NEEDS_CHANGES",
+  "OTHER",
+] as const;
+export type SignatureDeclineReason = (typeof SIGNATURE_DECLINE_REASONS)[number];
+
+export const STEP_UP_METHODS = ["TOTP", "EMAIL_OTP"] as const;
+export type StepUpMethod = (typeof STEP_UP_METHODS)[number];
+
+/**
+ * Quién llama en las rutas de firma: tenant del principal, empleado del perfil de people, usuario de
+ * la SESIÓN verificada (`x-user-id`, nunca del cliente) y la IP y el UA del navegador ya saneados por
+ * el controller (C-8; `null` = no se envía la cabecera y documents guarda NULL).
+ */
+export interface SignatureCaller extends DocumentsCaller {
+  readonly userId: string;
+  readonly clientIp: string | null;
+  readonly clientUserAgent: string | null;
+}
+
+/** Vista del firmante para el propio empleado (bandeja, detalle y resultado de cada acción). */
+export interface MySignature {
+  readonly signerId: string;
+  readonly requestId: string;
+  /** Título y mensaje los ve el propio firmante; el BFF NUNCA los registra. */
+  readonly title: string;
+  readonly message: string | null;
+  readonly role: SignatureSignerRole;
+  readonly status: SignatureSignerStatus;
+  readonly requestStatus: SignatureRequestStatus;
+  readonly routing: SignatureRouting;
+  readonly routingOrder: number;
+  readonly expiresAt: Date;
+  readonly viewedAt: Date | null;
+  readonly actedAt: Date | null;
+  readonly declineReasonCode: SignatureDeclineReason | null;
+  readonly createdAt: Date;
+  readonly completedAt: Date | null;
+}
+
+export interface MySignaturesQuery {
+  readonly scope: SignatureScope;
+  /** Cursor opaco de documents (base64url). */
+  readonly cursor?: string;
+}
+
+export interface MySignaturesPage {
+  readonly items: readonly MySignature[];
+  readonly nextCursor: string | null;
+}
+
+/** Reto de step-up abierto por documents en identity (`201`). */
+export interface StepUpChallenge {
+  readonly challengeId: string;
+  readonly method: StepUpMethod;
+  readonly expiresAt: Date;
+}
+
+export interface SignInput {
+  readonly challengeId: string;
+  readonly code: string;
+  readonly typedName: string;
+}
+
+export interface ApproveInput {
+  readonly challengeId: string;
+  readonly code: string;
+}
+
+export interface DeclineInput {
+  readonly reasonCode: SignatureDeclineReason;
+  readonly comment: string | null;
+}
+
+/** Contenido de firma descargable: la versión congelada (`original`) o el PDF sellado (`final`). */
+export type SignatureContentVariant = "original" | "final";
+
 export interface IDocumentsClient {
   /**
    * `GET /internal/:id/content` con `x-employee-id` (C7). 404 → `errors.notFound`, 409 →
@@ -269,4 +390,48 @@ export interface IDocumentsClient {
    * `SELF_DELIVERY_ACK_NOT_ALLOWED`; el resto → 503.
    */
   acknowledgeDelivery(caller: DocumentsCaller, deliveryId: string): Promise<DeliveryState>;
+
+  /**
+   * Firma electrónica (Lote 8.4A, brief común § 2.3). Todas las llamadas llevan `x-employee-id`,
+   * `x-user-id` y, si las hay, `x-client-ip` / `x-client-ua`. Los rechazos de documents se propagan
+   * con su MISMO código `DOCSIG…` y status (§ 2.6), solo los previstos para cada ruta; el resto → 503.
+   *
+   * LECTURA, con reintento transitorio: `listMySignatures`, `getMySignature` y las dos descargas.
+   */
+  listMySignatures(caller: SignatureCaller, query: MySignaturesQuery): Promise<MySignaturesPage>;
+
+  getMySignature(caller: SignatureCaller, signerId: string): Promise<MySignature>;
+
+  openMySignatureContent(
+    caller: SignatureCaller,
+    signerId: string,
+    variant: SignatureContentVariant,
+  ): Promise<DocumentContentStream>;
+
+  /** `POST …/open` (ESCRITURA, idempotente en documents: se reintenta ante fallo transitorio). */
+  openMySignature(caller: SignatureCaller, signerId: string): Promise<MySignature>;
+
+  /**
+   * ESCRITURA, UN SOLO intento (sin reintento transitorio): el step-up crea un reto y consume cupo, y
+   * `sign`/`approve` consumen el código en identity; un reintento ciego no aporta nada.
+   */
+  startMySignatureStepUp(caller: SignatureCaller, signerId: string): Promise<StepUpChallenge>;
+
+  signMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: SignInput,
+  ): Promise<MySignature>;
+
+  approveMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: ApproveInput,
+  ): Promise<MySignature>;
+
+  declineMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: DeclineInput,
+  ): Promise<MySignature>;
 }
