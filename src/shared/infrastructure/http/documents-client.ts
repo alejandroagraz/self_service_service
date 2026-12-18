@@ -8,6 +8,14 @@
  *   POST {DOCUMENTS_INTERNAL_URL}/api/v1/documents/internal/evidence                          (ESCRITURA)
  *   POST {DOCUMENTS_INTERNAL_URL}/api/v1/documents/internal/evidence/verify                   (ESCRITURA)
  *
+ * Entregas de distribuciones (Lote 8.3B, D-8.3-9, brief común § 6.7), bajo
+ * `/internal/employees/:employeeId/deliveries`:
+ *   GET  …/deliveries?page=          (lectura)      POST …/deliveries/:id/open         (ESCRITURA)
+ *   GET  …/deliveries/:id/content    (lectura)      POST …/deliveries/:id/acknowledge  (ESCRITURA)
+ * La clave de escritura se usa SOLO en `open` y `acknowledge` (documents los acepta solo con ella).
+ * Ambas son idempotentes en documents, por eso se reintentan ante fallo transitorio como las lecturas.
+ * Título, mensaje y nombre de fichero de una entrega NUNCA se registran.
+ *
  * Cabeceras: `x-service-name: self-service`, `x-internal-api-key` (clave de lectura o de escritura,
  * C7), `x-tenant-id` (tenant del principal) y, donde la ruta lo exige, `x-employee-id` (empleado
  * resuelto en servidor, nunca del cliente). NO reenvía el token del usuario.
@@ -42,7 +50,11 @@ import {
   type DocumentContentStream,
   type DocumentFileType,
   type DocumentsCaller,
+  type DeliveryState,
   type DocumentsPageMeta,
+  type EmployeeDeliveriesPage,
+  type EmployeeDeliveriesQuery,
+  type EmployeeDelivery,
   type EmployeeDocument,
   type EmployeeDocumentKind,
   type EmployeeDocumentsPage,
@@ -50,9 +62,13 @@ import {
   type EvidenceUpload,
   type EvidenceVerification,
   type IDocumentsClient,
+  OPENED_DELIVERY_STATUSES,
+  type OpenedDeliveryStatus,
   type UploadedEvidence,
   type UploadPolicy,
   type UploadPurpose,
+  VISIBLE_DELIVERY_STATUSES,
+  type VisibleDeliveryStatus,
 } from "../../../modules/self-portal/application/ports/documents-client.port";
 import { fail, type AppError } from "../../errors/app-error";
 import type { ErrorKey } from "../../errors/error-catalog";
@@ -75,10 +91,12 @@ import {
 import { rateLimitExceededError } from "./middlewares/rate-limit/ip-rate-limit";
 import {
   arrayOf,
+  booleanOf,
   broken,
   ContractViolation,
   instantOf,
   nonNegativeIntegerOf,
+  nullableInstantOf,
   nullableStringOf,
   objectOf,
   oneOf,
@@ -94,6 +112,8 @@ const SERVICE_SLUG = "self-service";
 const INTERNAL_PREFIX = "/api/v1/documents/internal";
 
 const KIND_VALUES: ReadonlySet<string> = new Set(EMPLOYEE_DOCUMENT_KINDS);
+const VISIBLE_DELIVERY_STATUS_VALUES: ReadonlySet<string> = new Set(VISIBLE_DELIVERY_STATUSES);
+const OPENED_DELIVERY_STATUS_VALUES: ReadonlySet<string> = new Set(OPENED_DELIVERY_STATUSES);
 const FILE_TYPE_VALUES: ReadonlySet<string> = new Set(DOCUMENT_FILE_TYPES);
 /** `Retry-After` por defecto (s) si documents responde 429 sin cabecera legible. */
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
@@ -208,6 +228,62 @@ export const parseVerification = (
   return seen.size === wanted.size ? { valid, invalid } : broken("valid/invalid");
 };
 
+/**
+ * Entrega visible del empleado (§ 6.7): SOLO los campos del contrato; cualquier extra se descarta.
+ * `fileName` es opcional en el contrato (ausente → `null`).
+ */
+export const parseEmployeeDelivery = (raw: unknown, field: string): EmployeeDelivery => {
+  const d = objectOf(raw, field);
+  const title = stringOf(d.title, `${field}.title`);
+  return {
+    id: uuidOf(d.id, `${field}.id`),
+    distributionId: uuidOf(d.distributionId, `${field}.distributionId`),
+    title: title.length > 0 ? title : broken(`${field}.title`),
+    message: nullableStringOf(d.message ?? null, `${field}.message`),
+    requiresAcknowledgment: booleanOf(d.requiresAcknowledgment, `${field}.requiresAcknowledgment`),
+    status: oneOf(
+      d.status,
+      VISIBLE_DELIVERY_STATUS_VALUES,
+      `${field}.status`,
+    ) as VisibleDeliveryStatus,
+    deliveredAt: nullableInstantOf(d.deliveredAt ?? null, `${field}.deliveredAt`),
+    readAt: nullableInstantOf(d.readAt ?? null, `${field}.readAt`),
+    acknowledgedAt: nullableInstantOf(d.acknowledgedAt ?? null, `${field}.acknowledgedAt`),
+    hasDocument: booleanOf(d.hasDocument, `${field}.hasDocument`),
+    fileName: nullableStringOf(d.fileName ?? null, `${field}.fileName`),
+  };
+};
+
+/**
+ * Estado tras `open` / `acknowledge` (§ 6.7, «devuelve el estado»). Se exige lo que el BFF devuelve:
+ * `status` ya abierto y `readAt`; `id`, si viaja, debe ser la entrega pedida. `expected` = estado
+ * mínimo que la operación garantiza (`ACKNOWLEDGED` tras el acuse, con `acknowledgedAt`).
+ */
+export const parseDeliveryState = (
+  raw: unknown,
+  deliveryId: string,
+  expected: OpenedDeliveryStatus,
+): DeliveryState => {
+  const d = objectOf(raw, "data");
+  if (d.id !== undefined && uuidOf(d.id, "id") !== deliveryId.toLowerCase()) {
+    broken("id");
+  }
+  const status = oneOf(d.status, OPENED_DELIVERY_STATUS_VALUES, "status") as OpenedDeliveryStatus;
+  const acknowledgedAt = nullableInstantOf(d.acknowledgedAt ?? null, "acknowledgedAt");
+  if (expected === "ACKNOWLEDGED" && (status !== "ACKNOWLEDGED" || acknowledgedAt === null)) {
+    broken("status");
+  }
+  if (status === "ACKNOWLEDGED" && acknowledgedAt === null) {
+    broken("acknowledgedAt");
+  }
+  return {
+    id: deliveryId.toLowerCase(),
+    status,
+    readAt: instantOf(d.readAt, "readAt"),
+    acknowledgedAt,
+  };
+};
+
 // ───────────────────────────── Contador del techo técnico ─────────────────────────────
 
 /** Deja pasar el stream y lo corta con error al superar `maxBytes` (marca `exceeded`). */
@@ -241,6 +317,11 @@ interface JsonCall<T> {
   readonly employeeId?: string;
   readonly body?: unknown;
   readonly parse: (data: unknown, envelope: Json) => T;
+  /**
+   * Rechazos de negocio de documents que el usuario debe ver (404/409/410 de las entregas): se
+   * traducen a su error del catálogo sin log de error. Cualquier otro status → 503.
+   */
+  readonly statusErrors?: Readonly<Partial<Record<number, ErrorKey>>>;
 }
 
 /** Plazos de la descarga de contenido (A7): cabeceras, inactividad del cuerpo y techo total, en ms. */
@@ -315,6 +396,13 @@ export class DocumentsClient implements IDocumentsClient {
     try {
       return await withTransientRetry(rootLogger(), spec.step, attempt);
     } catch (error) {
+      const mapped =
+        error instanceof UpstreamError && error.status !== undefined
+          ? spec.statusErrors?.[error.status]
+          : undefined;
+      if (mapped !== undefined) {
+        throw fail(mapped);
+      }
       log.error("documents no pudo atender la llamada interna.", {
         step: spec.step,
         status: error instanceof UpstreamError ? error.status : undefined,
@@ -332,20 +420,62 @@ export class DocumentsClient implements IDocumentsClient {
   ): Promise<DocumentContentStream> {
     const kindFilter =
       options.kind === undefined ? "" : `?kind=${encodeURIComponent(options.kind)}`;
-    const url = `${this.baseUrl}${INTERNAL_PREFIX}/${encodeURIComponent(documentId)}/content${kindFilter}`;
+    return this.streamContent({
+      url: `${this.baseUrl}${INTERNAL_PREFIX}/${encodeURIComponent(documentId)}/content${kindFilter}`,
+      // C7: documents comprueba que el documento es de ESTE empleado (404 si no).
+      headers: this.headers(this.readKey, caller.tenantId, caller.employeeId),
+      step: "documents:openContent",
+      route: "/internal/:id/content",
+      errors,
+      logRef: { documentId },
+    });
+  }
+
+  async openDeliveryContent(
+    caller: DocumentsCaller,
+    deliveryId: string,
+  ): Promise<DocumentContentStream> {
+    return this.streamContent({
+      url: `${this.deliveryUrl(caller, deliveryId)}/content`,
+      // LECTURA (D-8.3-9). El empleado viaja en la ruta (§ 6.7), como en la bóveda.
+      headers: this.headers(this.readKey, caller.tenantId),
+      step: "documents:openDeliveryContent",
+      route: "/internal/employees/:employeeId/deliveries/:id/content",
+      errors: {
+        notFound: "SELF_DELIVERY_NOT_FOUND",
+        pending: "SELF_DELIVERY_NOT_OPENED",
+        gone: "SELF_DELIVERY_NOT_FOUND",
+      },
+      logRef: { deliveryId },
+    });
+  }
+
+  /**
+   * Descarga en stream (A7, MD-4, guardian C-1…C-5) común a documentos y entregas: reintento
+   * transitorio ANTES del cuerpo, controlador por intento y vigilancia del cuerpo. `logRef` es el único
+   * identificador que llega a los logs (nunca cabeceras, claves, títulos ni nombres).
+   */
+  private async streamContent(spec: {
+    readonly url: string;
+    readonly headers: Record<string, string>;
+    readonly step: string;
+    readonly route: string;
+    readonly errors: ContentErrorKeys;
+    readonly logRef: Readonly<Record<string, string>>;
+  }): Promise<DocumentContentStream> {
+    const { url, errors } = spec;
     let response: Response;
     // Controlador del intento que obtuvo el 200: sigue vivo durante el cuerpo (C-3).
     let winner: AbortController | null = null;
     try {
-      response = await withTransientRetry(rootLogger(), "documents:openContent", async () => {
+      response = await withTransientRetry(rootLogger(), spec.step, async () => {
         // Uno POR INTENTO: abortar el de un intento fallido no afecta al siguiente.
         const controller = new AbortController();
         const candidate = await fetchStream(
           {
             url,
             method: "GET",
-            // C7: documents comprueba que el documento es de ESTE empleado (404 si no).
-            headers: this.headers(this.readKey, caller.tenantId, caller.employeeId),
+            headers: spec.headers,
             timeoutMs: this.contentLimits.headersTimeoutMs,
           },
           controller,
@@ -356,7 +486,7 @@ export class DocumentsClient implements IDocumentsClient {
         }
         await discardBody(candidate);
         throw new UpstreamError(
-          `documents respondió ${String(candidate.status)} en /internal/:id/content.`,
+          `documents respondió ${String(candidate.status)} en ${spec.route}.`,
           isRetryableStatus(candidate.status),
           candidate.status,
         );
@@ -368,6 +498,9 @@ export class DocumentsClient implements IDocumentsClient {
         }
         if (error.status === 409) {
           throw fail(errors.pending);
+        }
+        if (error.status === 410 && errors.gone !== undefined) {
+          throw fail(errors.gone);
         }
       }
       log.error("documents no pudo entregar el contenido del documento.", {
@@ -394,7 +527,7 @@ export class DocumentsClient implements IDocumentsClient {
     const stream = this.watchBody(
       Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>),
       controller,
-      documentId,
+      spec.logRef,
     );
     return {
       stream,
@@ -409,7 +542,7 @@ export class DocumentsClient implements IDocumentsClient {
           "El BFF descarta la descarga antes de servirla; se cierra el stream desde documents.",
           {
             code: "SELF_DOCUMENT_STREAM_DISCARDED",
-            documentId,
+            ...spec.logRef,
             bytesBuffered: stream.bytesForwarded,
           },
         );
@@ -421,15 +554,19 @@ export class DocumentsClient implements IDocumentsClient {
   /**
    * Vigilancia del cuerpo (C-2, C-4): inactividad y techo total. Al vencer, el stream falla con 503
    * `SSVSLF0002` (si aún no salieron las cabeceras al navegador, Fastify lo responde; si ya salieron,
-   * corta la conexión). Log y métrica sin cabeceras ni claves: solo `documentId` y bytes servidos.
+   * corta la conexión). Log y métrica sin cabeceras ni claves: solo el id (`documentId` o
+   * `deliveryId`) y bytes servidos.
    */
   private watchBody(
     body: Readable,
     controller: AbortController,
-    documentId: string,
+    logRef: Readonly<Record<string, string>>,
   ): IdleTimeoutStream {
     return watchDownloadBody(body, {
-      limits: { idleMs: this.contentLimits.idleMs, maxDurationMs: this.contentLimits.maxDurationMs },
+      limits: {
+        idleMs: this.contentLimits.idleMs,
+        maxDurationMs: this.contentLimits.maxDurationMs,
+      },
       controller,
       timeoutError: () => fail("SELF_UPSTREAM_UNAVAILABLE"),
       onAbort: (reason, bytesServed) => {
@@ -437,21 +574,21 @@ export class DocumentsClient implements IDocumentsClient {
         if (reason === "client_closed") {
           log.info("El cliente cortó la descarga; se cierra el stream desde documents.", {
             code: "SELF_DOCUMENT_STREAM_CLIENT_CLOSED",
-            documentId,
+            ...logRef,
             bytesServed,
           });
           return;
         }
         log.warn("Descarga desde documents cortada por plazo vencido.", {
           code: STREAM_TIMEOUT_LOG_CODES[reason],
-          documentId,
+          ...logRef,
           bytesServed,
         });
       },
       onUpstreamError: (error, bytesServed) => {
         log.warn("documents cortó la descarga a mitad del cuerpo.", {
           code: "SELF_DOCUMENT_STREAM_UPSTREAM_FAILED",
-          documentId,
+          ...logRef,
           bytesServed,
           reason: error.message,
         });
@@ -486,6 +623,62 @@ export class DocumentsClient implements IDocumentsClient {
         ),
         meta: parsePageMeta(envelope),
       }),
+    });
+  }
+
+  /** `…/internal/employees/:employeeId/deliveries/:deliveryId` (ambos codificados). */
+  private deliveryUrl(caller: DocumentsCaller, deliveryId: string): string {
+    return `${this.baseUrl}${INTERNAL_PREFIX}/employees/${encodeURIComponent(caller.employeeId)}/deliveries/${encodeURIComponent(deliveryId)}`;
+  }
+
+  async listEmployeeDeliveries(
+    caller: DocumentsCaller,
+    query: EmployeeDeliveriesQuery,
+  ): Promise<EmployeeDeliveriesPage> {
+    const page = query.page === undefined ? "" : `?page=${encodeURIComponent(String(query.page))}`;
+    return this.callJson({
+      step: "documents:listEmployeeDeliveries",
+      method: "GET",
+      url: `${this.baseUrl}${INTERNAL_PREFIX}/employees/${encodeURIComponent(caller.employeeId)}/deliveries${page}`,
+      // LECTURA (D-8.3-9).
+      apiKey: this.readKey,
+      tenantId: caller.tenantId,
+      parse: (data, envelope) => ({
+        items: arrayOf(data, "data").map((item, index) =>
+          parseEmployeeDelivery(item, `data[${String(index)}]`),
+        ),
+        meta: parsePageMeta(envelope),
+      }),
+    });
+  }
+
+  async openDelivery(caller: DocumentsCaller, deliveryId: string): Promise<DeliveryState> {
+    return this.callJson({
+      step: "documents:openDelivery",
+      method: "POST",
+      url: `${this.deliveryUrl(caller, deliveryId)}/open`,
+      // ESCRITURA (D-8.3-9): fija `read_at` la primera vez.
+      apiKey: this.uploadKey,
+      tenantId: caller.tenantId,
+      parse: (data) => parseDeliveryState(data, deliveryId, "READ"),
+      statusErrors: { 404: "SELF_DELIVERY_NOT_FOUND", 410: "SELF_DELIVERY_NOT_FOUND" },
+    });
+  }
+
+  async acknowledgeDelivery(caller: DocumentsCaller, deliveryId: string): Promise<DeliveryState> {
+    return this.callJson({
+      step: "documents:acknowledgeDelivery",
+      method: "POST",
+      url: `${this.deliveryUrl(caller, deliveryId)}/acknowledge`,
+      // ESCRITURA (D-8.3-9): fija `acknowledged_at` la primera vez.
+      apiKey: this.uploadKey,
+      tenantId: caller.tenantId,
+      parse: (data) => parseDeliveryState(data, deliveryId, "ACKNOWLEDGED"),
+      statusErrors: {
+        404: "SELF_DELIVERY_NOT_FOUND",
+        409: "SELF_DELIVERY_ACK_NOT_ALLOWED",
+        410: "SELF_DELIVERY_NOT_FOUND",
+      },
     });
   }
 

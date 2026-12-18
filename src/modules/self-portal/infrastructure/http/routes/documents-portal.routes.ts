@@ -2,7 +2,12 @@
  * Rutas de la bóveda documental propia y de la subida de evidencias del portal (Lote 4.5A, contrato
  * `lote-4.5a-contratos.md` §6), bajo el prefijo `/api/v1/self-service` (aplicado en `server.ts`):
  *   - `GET /me/documents` y `GET /me/documents/:documentId/content` (`self_service:read`);
- *   - `GET /me/documents/upload-policy` y `POST /me/evidence` (`self_service:punch`).
+ *   - `GET /me/documents/upload-policy` y `POST /me/evidence` (`self_service:punch`);
+ *   - documentos recibidos por distribución (Lote 8.3B, brief común § 7, `self_service:read`):
+ *     `GET /me/deliveries`, `POST /me/deliveries/:deliveryId/open`,
+ *     `GET /me/deliveries/:deliveryId/content` y `POST /me/deliveries/:deliveryId/acknowledge`. El BFF
+ *     usa la clave de LECTURA de documents para listar y descargar y la de ESCRITURA SOLO para `open` y
+ *     `acknowledge` (D-8.3-9). `open` y `acknowledge` no llevan cuerpo.
  *
  * `POST /me/evidence` recibe el fichero como cuerpo binario CRUDO (no multipart, no JSON): se registra en
  * su propio ámbito encapsulado, que retira los parsers heredados y monta uno de PASO DIRECTO (el cuerpo
@@ -11,7 +16,8 @@
  * el pre-chequeo de `Content-Length` del controller y el contador del cliente de documents (Fastify no
  * aplica `bodyLimit` a un parser de paso directo).
  *
- * Limitadores por usuario (C8), además del global por IP: 20 subidas/min y 60 descargas/min.
+ * Limitadores por usuario (C8), además del global por IP: 20 subidas/min, 60 descargas/min (bóveda y
+ * entregas comparten cupo) y 30 acciones de entrega/min (`open` + `acknowledge`).
  *
  * Todas declaran `schema` (DEC-16 = A); el `schema` NO valida: class-validator sigue siendo el validador.
  */
@@ -28,6 +34,12 @@ import {
   routeSchema,
 } from "../../../../../shared/infrastructure/http/openapi/route-schema";
 import {
+  MyDeliveriesQueryDto,
+  MyDeliveryDto,
+  MyDeliveryParamsDto,
+  MyDeliveryStateDto,
+} from "../../../application/dtos/self-portal-deliveries.dto";
+import {
   EvidenceUploadHeadersDto,
   MyDocumentContentParamsDto,
   MyDocumentDto,
@@ -37,6 +49,7 @@ import {
   UploadPolicyDto,
 } from "../../../application/dtos/self-portal-documents.dto";
 import { EVIDENCE_TECHNICAL_MAX_BYTES } from "../../../application/ports/documents-client.port";
+import { DeliveriesPortalController } from "../controllers/deliveries-portal.controller";
 import { DocumentsPortalController } from "../controllers/documents-portal.controller";
 
 const READ_PERMISSION = "self_service:read";
@@ -47,6 +60,8 @@ const TAG = "Portal del colaborador";
 export const EVIDENCE_UPLOADS_PER_MINUTE = 20;
 /** Descargas de contenido por usuario y minuto (decisión del BFF: documents descifra en memoria). */
 export const CONTENT_DOWNLOADS_PER_MINUTE = 60;
+/** `open` + `acknowledge` de entregas por usuario y minuto (escrituras en documents, Lote 8.3B). */
+export const DELIVERY_ACTIONS_PER_MINUTE = 30;
 const ONE_MINUTE_MS = 60_000;
 
 /** Media types que documents admite como evidencia (contrato §2: pdf, jpeg, png, webp). */
@@ -76,7 +91,13 @@ export const contentDownloadLimiter = (app: FastifyInstance) =>
 
 export const registerDocumentsPortalRoutes = (app: FastifyInstance): void => {
   const controller = container.resolve(DocumentsPortalController);
+  const deliveries = container.resolve(DeliveriesPortalController);
   const downloadLimiter = contentDownloadLimiter(app);
+  const deliveryActionLimiter = userRateLimit(app, {
+    name: "delivery-action",
+    max: DELIVERY_ACTIONS_PER_MINUTE,
+    timeWindowMs: ONE_MINUTE_MS,
+  });
 
   app.get(
     "/me/documents",
@@ -148,6 +169,114 @@ export const registerDocumentsPortalRoutes = (app: FastifyInstance): void => {
       }),
     },
     (request, reply) => controller.myDocumentContent(request, reply),
+  );
+
+  // ───── Documentos recibidos por distribución (Lote 8.3B, brief común § 7) ─────
+
+  app.get(
+    "/me/deliveries",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION)],
+      schema: routeSchema({
+        operationId: "listMyDeliveries",
+        summary: "Documentos recibidos por distribución del empleado autenticado, paginados.",
+        description:
+          "Solo entregas DELIVERED, READ o ACKNOWLEDGED del propio empleado (nunca PENDING, REVOKED ni FAILED). El empleado se resuelve en el servidor: un employeeId u otro parámetro no declarado → 422 SSVCOM0001. documents o people caídos, o contrato roto → 503.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        querystring: MyDeliveriesQueryDto,
+        response: {
+          description: "Página de documentos recibidos.",
+          list: [MyDeliveryDto],
+          paginated: true,
+        },
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => deliveries.myDeliveries(request, reply),
+  );
+
+  app.post(
+    "/me/deliveries/:deliveryId/open",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION), deliveryActionLimiter],
+      schema: routeSchema({
+        operationId: "openMyDelivery",
+        summary: "Abre un documento recibido (fija la primera apertura) y devuelve su estado.",
+        description:
+          "Sin cuerpo ni query (→ 422 SSVCOM0001). Idempotente: solo la primera llamada fija readAt (READ). Debe llamarse antes de pedir el contenido. Una entrega ajena, inexistente o no visible responde 404 SSVDOC0002 sin distinguirlas. Límite: 30 acciones/min por usuario.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        params: MyDeliveryParamsDto,
+        response: { description: "Estado de la entrega tras abrirla.", data: MyDeliveryStateDto },
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_DELIVERY_NOT_FOUND",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => deliveries.open(request, reply),
+  );
+
+  app.get(
+    "/me/deliveries/:deliveryId/content",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION), downloadLimiter],
+      schema: routeSchema({
+        operationId: "downloadMyDeliveryContent",
+        summary: "Descarga el PDF de un documento recibido ya abierto.",
+        description:
+          "Binario en stream, sin envelope, con las cabeceras de descarga de documents. 409 SSVDOC0003 si la entrega aún no se abrió (primero POST …/open). Una entrega ajena, inexistente o no visible responde 404 SSVDOC0002 sin distinguirlas. Sin parámetros de query (→ 422 SSVCOM0001). Límite: 60 descargas/min por usuario (compartido con la bóveda).",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        params: MyDeliveryParamsDto,
+        response: DOWNLOAD_RESPONSE,
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_DELIVERY_NOT_FOUND",
+          "SELF_DELIVERY_NOT_OPENED",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => deliveries.content(request, reply),
+  );
+
+  app.post(
+    "/me/deliveries/:deliveryId/acknowledge",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION), deliveryActionLimiter],
+      schema: routeSchema({
+        operationId: "acknowledgeMyDelivery",
+        summary:
+          "Registra «He leído y acepto» sobre un documento recibido (no es una firma electrónica).",
+        description:
+          "Sin cuerpo ni query (→ 422 SSVCOM0001). Idempotente: solo la primera llamada fija acknowledgedAt (ACKNOWLEDGED). 409 SSVDOC0004 si la entrega no exige acuse o aún no se abrió. Una entrega ajena, inexistente o no visible responde 404 SSVDOC0002. Límite: 30 acciones/min por usuario.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        params: MyDeliveryParamsDto,
+        response: { description: "Estado de la entrega tras el acuse.", data: MyDeliveryStateDto },
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "SELF_DELIVERY_NOT_FOUND",
+          "SELF_DELIVERY_ACK_NOT_ALLOWED",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => deliveries.acknowledge(request, reply),
   );
 
   // Ámbito propio: solo esta ruta acepta un cuerpo binario crudo (C1).

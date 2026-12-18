@@ -31,6 +31,10 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | GET | `/api/v1/self-service/me/documents/:documentId/content` | `self_service:read` | people + documents (`:id/content`, `x-employee-id`) |
 | GET | `/api/v1/self-service/me/documents/upload-policy` | `self_service:punch` | documents (`upload-policy`) |
 | POST | `/api/v1/self-service/me/evidence` | `self_service:punch` | people + documents (`evidence`, escritura, stream) |
+| GET | `/api/v1/self-service/me/deliveries` | `self_service:read` | people + documents (`employees/:id/deliveries`, lectura) |
+| POST | `/api/v1/self-service/me/deliveries/:deliveryId/open` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/open`, ESCRITURA) |
+| GET | `/api/v1/self-service/me/deliveries/:deliveryId/content` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/content`, lectura, stream) |
+| POST | `/api/v1/self-service/me/deliveries/:deliveryId/acknowledge` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/acknowledge`, ESCRITURA) |
 | GET | `/api/v1/self-service/me/overtime-requests/:id/evidence/:documentId` | `self_service:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/team/overtime-exceptions/:id/evidence/:documentId` | `team:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/me/enps` | `self_service:read` | people + talent (`enps/pending`, lectura) |
@@ -152,6 +156,23 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
   → 403 `SSVOVT0010`; resto → 503. Documento ajeno/inexistente en documents → 404 `SSVDOC0001`.
 - Limitadores por usuario (`createRateLimit`, además del global por IP): 20 subidas/min y 60
   descargas/min.
+
+## Documentos recibidos por distribución (Lote 8.3B, brief común § 6.7 y § 7)
+
+- Claves (D-8.3-9): LECTURA para `GET …/deliveries` y `GET …/deliveries/:id/content`; ESCRITURA
+  (`documents_upload_key_self_service`) SOLO para `POST …/open` y `POST …/acknowledge`. El test
+  `tests/unit/documents-client-headers.test.ts` fija la clave de cada llamada del cliente.
+- El empleado viaja en la RUTA interna (`/internal/employees/:employeeId/deliveries…`), resuelto del
+  perfil de people; nunca del cliente (query o cuerpo con campos → 422 `SSVCOM0001`).
+- `open` fija `read_at` (C2-10) y debe preceder al contenido: el contenido sin abrir → 409 `SSVDOC0003`.
+  `acknowledge` sin acuse exigido o sin abrir → 409 `SSVDOC0004` (no se distinguen). Entrega ajena,
+  inexistente o no visible (404 o 410 de documents) → 404 `SSVDOC0002`. Resto → 503 `SSVSLF0002`.
+- `open` y `acknowledge` son idempotentes en documents: se reintentan ante fallo transitorio como las
+  lecturas. Son acciones SIN cuerpo (`BODYLESS_ACTIONS` del test de deriva). El contenido va en stream
+  por la misma tubería que `openContent` (`streamContent`), con el cupo de 60 descargas/min; `open` y
+  `acknowledge` comparten un cupo propio de 30/min por usuario.
+- Título, mensaje y `fileName` de una entrega NUNCA se registran (logs solo con `deliveryId`, status y
+  el NOMBRE del campo roto del contrato).
 
 ## Encuestas eNPS anónimas (GAP-048, Lote 4.6B, contrato `lote-4.6-paso0-contratos.md` B5/B8)
 

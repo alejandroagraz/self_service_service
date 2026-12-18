@@ -6,6 +6,9 @@
  *
  * Se ejercita CADA método público de `DocumentsClient` (todos pasan por `headers(...)`) contra un
  * servidor local que captura las cabeceras recibidas; tampoco viaja el token del usuario.
+ *
+ * Lote 8.3B (D-8.3-9): además, QUÉ clave usa cada llamada. Las entregas usan la de LECTURA para la
+ * lista y el contenido y la de ESCRITURA SOLO para `open` y `acknowledge`.
  */
 import "../support/test-env";
 
@@ -21,11 +24,59 @@ import { DocumentsClient } from "../../src/shared/infrastructure/http/documents-
 
 let server: Server;
 let baseUrl = "";
-const received: { path: string; headers: IncomingHttpHeaders }[] = [];
+const received: { method: string; path: string; headers: IncomingHttpHeaders }[] = [];
+
+const READ_KEY = "read-key";
+const UPLOAD_KEY = "upload-key";
+
+const newClient = (): DocumentsClient =>
+  new DocumentsClient(
+    baseUrl,
+    READ_KEY,
+    UPLOAD_KEY,
+    2_000,
+    10_000,
+    { headersTimeoutMs: 2_000, idleMs: 10_000, maxDurationMs: 30_000 },
+    { recordAbort: () => undefined },
+  );
+
+/** Llama a TODOS los métodos públicos del cliente (el resultado no importa aquí). */
+const callEveryMethod = async (client: DocumentsClient): Promise<void> => {
+  const caller = { tenantId: randomUUID(), employeeId: randomUUID() };
+  const ignore = (): undefined => undefined;
+
+  for (const options of [{}, { kind: "OVERTIME_EVIDENCE" as const }]) {
+    const content = await client.openContent(
+      caller,
+      randomUUID(),
+      { notFound: "SELF_DOCUMENT_NOT_FOUND", pending: "SELF_DOCUMENT_NOT_FOUND" },
+      options,
+    );
+    content.stream.resume();
+    await finished(content.stream);
+  }
+  await client.listEmployeeDocuments(caller, {}).catch(ignore);
+  await client.getUploadPolicy(caller.tenantId, "EVIDENCE").catch(ignore);
+  await client.verifyEvidence(caller, [randomUUID()]).catch(ignore);
+  await client
+    .uploadEvidence(caller, {
+      body: Readable.from([Buffer.from("png")]),
+      contentType: "image/png",
+      encodedFileName: "captura.png",
+      contentLength: 3,
+    })
+    .catch(ignore);
+  await client.listEmployeeDeliveries(caller, { page: 1 }).catch(ignore);
+  await client.openDelivery(caller, randomUUID()).catch(ignore);
+  const delivery = await client.openDeliveryContent(caller, randomUUID());
+  delivery.stream.resume();
+  await finished(delivery.stream);
+  await client.acknowledgeDelivery(caller, randomUUID()).catch(ignore);
+};
 
 before(async () => {
   server = createServer((req, res) => {
-    received.push({ path: req.url ?? "", headers: req.headers });
+    received.push({ method: req.method ?? "GET", path: req.url ?? "", headers: req.headers });
     req.resume();
     req.on("end", () => {
       if (/\/content(\?|$)/.test(req.url ?? "")) {
@@ -52,46 +103,48 @@ after(async () => {
 });
 
 test("C-7: ningún método de DocumentsClient envía x-acting-user-id (ni authorization)", async () => {
-  const client = new DocumentsClient(
-    baseUrl,
-    "read-key",
-    "upload-key",
-    2_000,
-    10_000,
-    { headersTimeoutMs: 2_000, idleMs: 10_000, maxDurationMs: 30_000 },
-    { recordAbort: () => undefined },
-  );
-  const caller = { tenantId: randomUUID(), employeeId: randomUUID() };
-  const ignore = (): undefined => undefined;
+  received.length = 0;
+  await callEveryMethod(newClient());
 
-  for (const options of [{}, { kind: "OVERTIME_EVIDENCE" as const }]) {
-    const content = await client.openContent(
-      caller,
-      randomUUID(),
-      { notFound: "SELF_DOCUMENT_NOT_FOUND", pending: "SELF_DOCUMENT_NOT_FOUND" },
-      options,
-    );
-    content.stream.resume();
-    await finished(content.stream);
-  }
-  await client.listEmployeeDocuments(caller, {}).catch(ignore);
-  await client.getUploadPolicy(caller.tenantId, "EVIDENCE").catch(ignore);
-  await client.verifyEvidence(caller, [randomUUID()]).catch(ignore);
-  await client
-    .uploadEvidence(caller, {
-      body: Readable.from([Buffer.from("png")]),
-      contentType: "image/png",
-      encodedFileName: "captura.png",
-      contentLength: 3,
-    })
-    .catch(ignore);
-
-  assert.equal(received.length, 6, received.map((call) => call.path).join(", "));
+  assert.equal(received.length, 10, received.map((call) => call.path).join(", "));
   for (const call of received) {
     assert.equal(call.headers["x-acting-user-id"], undefined, call.path);
     assert.equal(call.headers.authorization, undefined, call.path);
     // Sí viajan las cabeceras de confianza del propio servicio.
     assert.equal(typeof call.headers["x-internal-api-key"], "string", call.path);
     assert.equal(typeof call.headers["x-tenant-id"], "string", call.path);
+  }
+});
+
+/** Ruta interna sin ids ni query, para comparar: `/internal/<x>/…` → plantilla con `:id`. */
+const templateOf = (method: string, path: string): string =>
+  `${method} ${path
+    .split("?", 1)[0]
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, ":id")}`;
+
+test("D-8.3-9 / C7: clave de LECTURA o de ESCRITURA por llamada; escritura SOLO en evidencias, open y acknowledge", async () => {
+  received.length = 0;
+  await callEveryMethod(newClient());
+
+  const P = "/api/v1/documents/internal";
+  const keys = received.map((call) => [
+    templateOf(call.method, call.path),
+    call.headers["x-internal-api-key"],
+  ]);
+  assert.deepEqual(keys, [
+    [`GET ${P}/:id/content`, READ_KEY],
+    [`GET ${P}/:id/content`, READ_KEY],
+    [`GET ${P}/employees/:id/documents`, READ_KEY],
+    [`GET ${P}/upload-policy`, READ_KEY],
+    [`POST ${P}/evidence/verify`, UPLOAD_KEY],
+    [`POST ${P}/evidence`, UPLOAD_KEY],
+    [`GET ${P}/employees/:id/deliveries`, READ_KEY],
+    [`POST ${P}/employees/:id/deliveries/:id/open`, UPLOAD_KEY],
+    [`GET ${P}/employees/:id/deliveries/:id/content`, READ_KEY],
+    [`POST ${P}/employees/:id/deliveries/:id/acknowledge`, UPLOAD_KEY],
+  ]);
+  // Las entregas llevan el empleado en la RUTA (§ 6.7), no en `x-employee-id`.
+  for (const call of received.filter((c) => c.path.includes("/deliveries"))) {
+    assert.equal(call.headers["x-employee-id"], undefined, call.path);
   }
 });

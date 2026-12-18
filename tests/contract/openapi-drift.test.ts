@@ -99,10 +99,14 @@ const FIXED_EXCLUSION: readonly string[] = ["GET /health", "GET /metrics", "OPTI
 const PUBLIC_ROUTES: readonly string[] = [`GET ${OPENAPI_DOCUMENT_ROUTE}`];
 
 /**
- * Lista CERRADA de acciones POST/PUT/PATCH sin cuerpo (R8.2). Vacía: toda escritura de self_service
- * lleva cuerpo (la subida de evidencia, binario crudo `string`/`binary`).
+ * Lista CERRADA de acciones POST/PUT/PATCH sin cuerpo (R8.2). Toda otra escritura de self_service lleva
+ * cuerpo (la subida de evidencia, binario crudo `string`/`binary`). Lote 8.3B: `open` y `acknowledge`
+ * de una entrega son acciones sobre el recurso de la ruta (el controller rechaza cualquier campo con 422).
  */
-const BODYLESS_ACTIONS: readonly string[] = [];
+const BODYLESS_ACTIONS: readonly string[] = [
+  "POST /api/v1/self-service/me/deliveries/:deliveryId/open",
+  "POST /api/v1/self-service/me/deliveries/:deliveryId/acknowledge",
+];
 
 /**
  * Lista CERRADA de rutas con entradas documentadas que su controller NO valida (R8.9, deuda Baja):
@@ -805,6 +809,78 @@ test("Lote 4.5A: las respuestas reales de la bóveda, la política y la subida d
     "image/webp",
   ]);
   assert.deepEqual(content["application/pdf"].schema, { type: "string", format: "binary" });
+});
+
+test("Lote 8.3B: las respuestas reales de los documentos recibidos tienen la forma documentada y los códigos SSVDOC", async () => {
+  const deliveryId = randomUUID();
+  h.upstream.documentsApi.deliveries = pagedData([
+    {
+      id: deliveryId,
+      distributionId: randomUUID(),
+      title: "Circular",
+      message: null,
+      requiresAcknowledgment: true,
+      status: "DELIVERED",
+      deliveredAt: "2026-12-16T09:00:00.000Z",
+      readAt: null,
+      acknowledgedAt: null,
+      hasDocument: true,
+    },
+  ]);
+  h.upstream.documentsApi.deliveryOpen = okData({
+    id: deliveryId,
+    status: "READ",
+    readAt: "2026-12-17T10:00:00.000Z",
+    acknowledgedAt: null,
+  });
+  h.upstream.documentsApi.deliveryAcknowledge = okData({
+    id: deliveryId,
+    status: "ACKNOWLEDGED",
+    readAt: "2026-12-17T10:00:00.000Z",
+    acknowledgedAt: "2026-12-17T10:01:00.000Z",
+  });
+  const auth = { authorization: `Bearer ${TOKEN}` };
+
+  const list = await h.app.inject({ method: "GET", url: `${API}/me/deliveries`, headers: auth });
+  assert.equal(list.statusCode, 200);
+  assertShape(list.json(), okSchemaOf("GET", `${API}/me/deliveries`), "me/deliveries");
+  const listSchema = (okSchemaOf("GET", `${API}/me/deliveries`).properties as Record<string, Json>)
+    .data;
+  assertShape(list.json().data[0], listSchema.items as Json, "me/deliveries[]");
+
+  for (const action of ["open", "acknowledge"]) {
+    const res = await h.app.inject({
+      method: "POST",
+      url: `${API}/me/deliveries/${deliveryId}/${action}`,
+      headers: auth,
+    });
+    assert.equal(res.statusCode, 200, action);
+    assertShape(
+      res.json(),
+      okSchemaOf("POST", `${API}/me/deliveries/:deliveryId/${action}`),
+      `me/deliveries/${action}`,
+    );
+  }
+
+  const document = (
+    await h.app.inject({ method: "GET", url: `${API}/docs/openapi.json` })
+  ).json() as { paths: Record<string, Record<string, Json>> };
+  const codesOf = (operation: Json, status: string): unknown =>
+    (
+      (
+        (
+          (((operation.responses as Json)[status] as Json).content as Json)[
+            "application/json"
+          ] as Json
+        ).schema as Json
+      ).properties as Json
+    ).code;
+  const content = document.paths[`${API}/me/deliveries/{deliveryId}/content`]?.get as Json;
+  assert.deepEqual((codesOf(content, "404") as Json).enum, ["SSVSLF0001", "SSVDOC0002"]);
+  assert.deepEqual((codesOf(content, "409") as Json).enum, ["SSVDOC0003"]);
+  const acknowledge = document.paths[`${API}/me/deliveries/{deliveryId}/acknowledge`]?.post as Json;
+  assert.deepEqual((codesOf(acknowledge, "409") as Json).enum, ["SSVDOC0004"]);
+  assert.equal(acknowledge.requestBody, undefined, "acción sin cuerpo");
 });
 
 test("Lote 4.6B: las respuestas reales de las encuestas eNPS tienen la forma documentada y los códigos SSVENP", async () => {
