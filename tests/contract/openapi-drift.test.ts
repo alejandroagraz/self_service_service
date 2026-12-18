@@ -102,10 +102,13 @@ const PUBLIC_ROUTES: readonly string[] = [`GET ${OPENAPI_DOCUMENT_ROUTE}`];
  * Lista CERRADA de acciones POST/PUT/PATCH sin cuerpo (R8.2). Toda otra escritura de self_service lleva
  * cuerpo (la subida de evidencia, binario crudo `string`/`binary`). Lote 8.3B: `open` y `acknowledge`
  * de una entrega son acciones sobre el recurso de la ruta (el controller rechaza cualquier campo con 422).
+ * Lote 8.4A: `open` y `step-up` de una firma, igual.
  */
 const BODYLESS_ACTIONS: readonly string[] = [
   "POST /api/v1/self-service/me/deliveries/:deliveryId/open",
   "POST /api/v1/self-service/me/deliveries/:deliveryId/acknowledge",
+  "POST /api/v1/self-service/me/signatures/:signerId/open",
+  "POST /api/v1/self-service/me/signatures/:signerId/step-up",
 ];
 
 /**
@@ -881,6 +884,99 @@ test("Lote 8.3B: las respuestas reales de los documentos recibidos tienen la for
   const acknowledge = document.paths[`${API}/me/deliveries/{deliveryId}/acknowledge`]?.post as Json;
   assert.deepEqual((codesOf(acknowledge, "409") as Json).enum, ["SSVDOC0004"]);
   assert.equal(acknowledge.requestBody, undefined, "acción sin cuerpo");
+});
+
+test("Lote 8.4A: las respuestas reales de la firma tienen la forma documentada y los códigos DOCSIG", async () => {
+  const signerId = randomUUID();
+  const signature = (overrides: Json = {}): Json => ({
+    signer_id: signerId,
+    request_id: randomUUID(),
+    title: "Contrato",
+    message: null,
+    role: "SIGNER",
+    status: "VIEWED",
+    request_status: "IN_PROGRESS",
+    routing: "PARALLEL",
+    routing_order: 1,
+    expires_at: "2027-01-02T10:00:00.000Z",
+    viewed_at: "2026-12-18T10:00:00.000Z",
+    acted_at: null,
+    decline_reason_code: null,
+    created_at: "2026-12-18T09:00:00.000Z",
+    completed_at: null,
+    ...overrides,
+  });
+  const acted = { acted_at: "2026-12-18T10:05:00.000Z" };
+  h.upstream.documentsApi.signatures = okData({ items: [signature()], next_cursor: "YWJj" });
+  h.upstream.documentsApi.signatureDetail = okData(signature());
+  h.upstream.documentsApi.signatureOpen = okData(signature());
+  h.upstream.documentsApi.signatureStepUp = createdData({
+    challenge_id: randomUUID(),
+    method: "TOTP",
+    expires_at: "2026-12-18T10:10:00.000Z",
+  });
+  h.upstream.documentsApi.signatureSign = okData(signature({ status: "SIGNED", ...acted }));
+  h.upstream.documentsApi.signatureApprove = okData(
+    signature({ role: "APPROVER", status: "APPROVED", ...acted }),
+  );
+  h.upstream.documentsApi.signatureDecline = okData(
+    signature({ status: "DECLINED", decline_reason_code: "OTHER", ...acted }),
+  );
+  const auth = { authorization: `Bearer ${TOKEN}` };
+  const base = `${API}/me/signatures`;
+
+  const list = await h.app.inject({ method: "GET", url: base, headers: auth });
+  assert.equal(list.statusCode, 200);
+  assertShape(list.json(), okSchemaOf("GET", base), "me/signatures");
+  const detail = await h.app.inject({ method: "GET", url: `${base}/${signerId}`, headers: auth });
+  assertShape(detail.json(), okSchemaOf("GET", `${base}/:signerId`), "me/signatures/:id");
+
+  const bodies: Record<string, Json | undefined> = {
+    open: undefined,
+    "step-up": undefined,
+    sign: { challenge_id: randomUUID(), code: "123456", typed_name: "Ana" },
+    approve: { challenge_id: randomUUID(), code: "123456" },
+    decline: { reason_code: "OTHER", comment: "x" },
+  };
+  for (const [action, payload] of Object.entries(bodies)) {
+    const res = await h.app.inject({
+      method: "POST",
+      url: `${base}/${signerId}/${action}`,
+      headers: {
+        ...auth,
+        ...(payload === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(payload === undefined ? {} : { payload: JSON.stringify(payload) }),
+    });
+    assert.equal(res.statusCode, action === "step-up" ? 201 : 200, action);
+    assertShape(
+      res.json(),
+      okSchemaOf("POST", `${base}/:signerId/${action}`, action === "step-up" ? "201" : "200"),
+      action,
+    );
+  }
+
+  const document = (
+    await h.app.inject({ method: "GET", url: `${API}/docs/openapi.json` })
+  ).json() as { paths: Record<string, Record<string, Json>> };
+  const codesOf = (operation: Json, status: string): unknown =>
+    (
+      (
+        (
+          (((operation.responses as Json)[status] as Json).content as Json)[
+            "application/json"
+          ] as Json
+        ).schema as Json
+      ).properties as Json
+    ).code;
+  const sign = document.paths[`${base}/{signerId}/sign`]?.post as Json;
+  assert.deepEqual((codesOf(sign, "422") as Json).enum, ["SSVCOM0001", "DOCSIG0017"]);
+  assert.deepEqual((codesOf(sign, "423") as Json).enum, ["DOCSIG0011", "DOCSIG0018"]);
+  const content = document.paths[`${base}/{signerId}/content`]?.get as Json;
+  assert.deepEqual((codesOf(content, "409") as Json).enum, ["DOCSIG0012"]);
+  const stepUp = document.paths[`${base}/{signerId}/step-up`]?.post as Json;
+  assert.equal(stepUp.requestBody, undefined, "acción sin cuerpo");
+  assert.ok(((codesOf(stepUp, "429") as Json).enum as string[]).includes("DOCSIG0010"));
 });
 
 test("Lote 4.6B: las respuestas reales de las encuestas eNPS tienen la forma documentada y los códigos SSVENP", async () => {

@@ -35,6 +35,13 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | POST | `/api/v1/self-service/me/deliveries/:deliveryId/open` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/open`, ESCRITURA) |
 | GET | `/api/v1/self-service/me/deliveries/:deliveryId/content` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/content`, lectura, stream) |
 | POST | `/api/v1/self-service/me/deliveries/:deliveryId/acknowledge` | `self_service:read` | people + documents (`employees/:id/deliveries/:id/acknowledge`, ESCRITURA) |
+| GET | `/api/v1/self-service/me/signatures?scope&cursor` | `self_service:read` | people + documents (`internal/signatures`, lectura) |
+| GET | `/api/v1/self-service/me/signatures/:signerId` | `self_service:read` | people + documents (`internal/signatures/:id`, lectura) |
+| POST | `/api/v1/self-service/me/signatures/:signerId/open` | `self_service:read` | people + documents (`…/open`, ESCRITURA) |
+| GET | `/api/v1/self-service/me/signatures/:signerId/content` | `self_service:read` | people + documents (`…/content`, lectura, stream) |
+| GET | `/api/v1/self-service/me/signatures/:signerId/final/content` | `self_service:read` | people + documents (`…/final/content`, lectura, stream) |
+| POST | `/api/v1/self-service/me/signatures/:signerId/step-up` | `self_service:read` | people + documents (`…/step-up`, ESCRITURA, 201) |
+| POST | `/api/v1/self-service/me/signatures/:signerId/sign` · `/approve` · `/decline` | `self_service:read` | people + documents (`…/sign` · `/approve` · `/decline`, ESCRITURA) |
 | GET | `/api/v1/self-service/me/overtime-requests/:id/evidence/:documentId` | `self_service:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/team/overtime-exceptions/:id/evidence/:documentId` | `team:read` | people + time (`evidence-access`) + documents |
 | GET | `/api/v1/self-service/me/enps` | `self_service:read` | people + talent (`enps/pending`, lectura) |
@@ -62,7 +69,7 @@ people** (único dueño del vínculo `userId↔empleado`) antes de consultar a l
    secreto `people_internal_write_key_self_service`); el GET (`current`), la de lectura de time. Las
    dos claves deben ser distintas (fail-fast).
 
-Las nueve claves (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
+Las nueve claves (sin claves nuevas en el Lote 8.4A) (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
 el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se escriben en logs.
 
 ## Saldo de vacaciones no autoritativo en v1.0 (MD-10, DEC-81)
@@ -173,6 +180,41 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
   `acknowledge` comparten un cupo propio de 30/min por usuario.
 - Título, mensaje y `fileName` de una entrega NUNCA se registran (logs solo con `deliveryId`, status y
   el NOMBRE del campo roto del contrato).
+
+## Firma electrónica del portal (Lote 8.4A, brief común § 2.3 y § 2.6)
+
+- Rutas `/me/signatures…` ESPEJO de las internas `/api/v1/documents/internal/signatures…`: cuerpos y
+  respuestas en **snake_case** (como todo el contrato de firma), no en el camelCase del resto del BFF.
+- Cabeceras hacia documents: las de siempre + `x-employee-id` (perfil de people) + **`x-user-id`**
+  (`userId` del principal verificado; nunca del cliente) + `x-client-ip` (`request.ip`, solo si
+  `net.isIP` la reconoce) y `x-client-ua` (`user-agent` recortado a 256; se omite si está vacío, mal
+  formado o con `\p{Cc}`). Una cabecera omitida = NULL en la evidencia (C-8), nunca un rechazo.
+- Claves: LECTURA en bandeja, detalle, `content` y `final/content`; ESCRITURA
+  (`documents_upload_key_self_service`) en `open`, `step-up`, `sign`, `approve` y `decline`. Lo fija
+  `tests/unit/documents-client-headers.test.ts`.
+- Reintento transitorio solo en lecturas y `open` (idempotente). `step-up`, `sign`, `approve` y
+  `decline`: UN solo intento (el reto consume cupo y el código se consume en identity).
+- Errores: los rechazos de documents se propagan con su **MISMO código `DOCSIG…` y status** (única
+  excepción al formato `SSV…` del catálogo, sección SIG). Solo los previstos para cada ruta
+  (`SIGNATURE_ERRORS` de `documents-client.ts`, por par exacto código + status); `errors` solo se
+  propaga (saneado) en `DOCSIG0017` (`attempts_left`) y `DOCSIG0018` (`locked_until`). Código no
+  previsto, status distinto, 401/403 de clave, caída o contrato roto → 503 `SSVSLF0002`.
+- Validación (mensajes fijos, sin repetir el valor): `code` `^[0-9]{6}$`; `challenge_id` uuid;
+  `typed_name` recortado, 1–200, bien formado (sin surrogates sueltos) y sin `\p{Cc}`; `reason_code`
+  del catálogo `CONTENT_DISAGREEMENT | WRONG_RECIPIENT | NEEDS_CHANGES | OTHER`; `comment` opcional,
+  recortado (vacío = sin comentario), ≤ 500, bien formado, sin controles salvo saltos de línea. `open` y
+  `step-up` no llevan cuerpo (`BODYLESS_ACTIONS`). `scope` `pending` (defecto) | `history`; `cursor`
+  base64url ≤ 512.
+- Respuesta: vista del firmante (`signer_id`, `request_id`, `title`, `message`, `role`, `status`,
+  `request_status`, `routing`, `routing_order`, `expires_at`, `viewed_at`, `acted_at`,
+  `decline_reason_code`, `created_at`, `completed_at`); cualquier otro campo de documents (hashes, IP,
+  UA, nombre tecleado) se descarta. Bandeja `{ items, next_cursor }`; step-up 201 `{ challenge_id,
+  method, expires_at }`. Cada acción exige su efecto (open → `viewed_at`; sign → `SIGNED`; approve →
+  `APPROVED`; decline → `DECLINED` con motivo); si no, contrato roto.
+- Limitadores por usuario: step-up 5/15 min; sign + approve + decline 10/min (común); open + content +
+  final/content 30/min (común). Las descargas usan la misma tubería de stream que las entregas.
+- Nunca se registran título, mensaje, nombre tecleado, comentario ni código OTP
+  (`tests/http/my-signatures.test.ts`).
 
 ## Encuestas eNPS anónimas (GAP-048, Lote 4.6B, contrato `lote-4.6-paso0-contratos.md` B5/B8)
 

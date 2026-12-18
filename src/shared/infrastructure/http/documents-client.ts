@@ -16,6 +16,18 @@
  * Ambas son idempotentes en documents, por eso se reintentan ante fallo transitorio como las lecturas.
  * Título, mensaje y nombre de fichero de una entrega NUNCA se registran.
  *
+ * Firma electrónica (Lote 8.4A, brief común § 2.3), bajo `/internal/signatures`:
+ *   GET  …/signatures?scope&cursor        (lectura)      POST …/signatures/:id/open      (ESCRITURA)
+ *   GET  …/signatures/:id                 (lectura)      POST …/signatures/:id/step-up   (ESCRITURA)
+ *   GET  …/signatures/:id/content         (lectura)      POST …/signatures/:id/sign      (ESCRITURA)
+ *   GET  …/signatures/:id/final/content   (lectura)      POST …/signatures/:id/approve   (ESCRITURA)
+ *                                                        POST …/signatures/:id/decline   (ESCRITURA)
+ * Cabeceras: `x-employee-id` (perfil de people), `x-user-id` (sesión verificada) y, si son válidas,
+ * `x-client-ip` / `x-client-ua` (C-8). Los rechazos previstos de cada ruta se propagan con su MISMO
+ * código `DOCSIG…` y status (§ 2.6); cualquier otro → 503. `open` se reintenta (idempotente);
+ * `step-up`, `sign`, `approve` y `decline` van en UN solo intento. Título, mensaje, nombre tecleado,
+ * comentario y código OTP NUNCA se registran.
+ *
  * Cabeceras: `x-service-name: self-service`, `x-internal-api-key` (clave de lectura o de escritura,
  * C7), `x-tenant-id` (tenant del principal) y, donde la ruta lo exige, `x-employee-id` (empleado
  * resuelto en servidor, nunca del cliente). NO reenvía el token del usuario.
@@ -62,7 +74,28 @@ import {
   type EvidenceUpload,
   type EvidenceVerification,
   type IDocumentsClient,
+  type ApproveInput,
+  type DeclineInput,
+  type MySignature,
+  type MySignaturesPage,
+  type MySignaturesQuery,
   OPENED_DELIVERY_STATUSES,
+  SIGNATURE_DECLINE_REASONS,
+  SIGNATURE_REQUEST_STATUSES,
+  SIGNATURE_ROUTINGS,
+  SIGNATURE_SIGNER_ROLES,
+  SIGNATURE_SIGNER_STATUSES,
+  type SignatureCaller,
+  type SignatureContentVariant,
+  type SignatureDeclineReason,
+  type SignatureRequestStatus,
+  type SignatureRouting,
+  type SignatureSignerRole,
+  type SignatureSignerStatus,
+  type SignInput,
+  STEP_UP_METHODS,
+  type StepUpChallenge,
+  type StepUpMethod,
   type OpenedDeliveryStatus,
   type UploadedEvidence,
   type UploadPolicy,
@@ -95,6 +128,7 @@ import {
   broken,
   ContractViolation,
   instantOf,
+  type MappedError,
   nonNegativeIntegerOf,
   nullableInstantOf,
   nullableStringOf,
@@ -117,6 +151,97 @@ const OPENED_DELIVERY_STATUS_VALUES: ReadonlySet<string> = new Set(OPENED_DELIVE
 const FILE_TYPE_VALUES: ReadonlySet<string> = new Set(DOCUMENT_FILE_TYPES);
 /** `Retry-After` por defecto (s) si documents responde 429 sin cabecera legible. */
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
+
+const SIGNATURE_ROLE_VALUES: ReadonlySet<string> = new Set(SIGNATURE_SIGNER_ROLES);
+const SIGNATURE_SIGNER_STATUS_VALUES: ReadonlySet<string> = new Set(SIGNATURE_SIGNER_STATUSES);
+const SIGNATURE_REQUEST_STATUS_VALUES: ReadonlySet<string> = new Set(SIGNATURE_REQUEST_STATUSES);
+const SIGNATURE_ROUTING_VALUES: ReadonlySet<string> = new Set(SIGNATURE_ROUTINGS);
+const SIGNATURE_DECLINE_REASON_VALUES: ReadonlySet<string> = new Set(SIGNATURE_DECLINE_REASONS);
+const STEP_UP_METHOD_VALUES: ReadonlySet<string> = new Set(STEP_UP_METHODS);
+/** Cursor opaco de la bandeja de firma (base64url, acotado). */
+export const SIGNATURE_CURSOR_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
+/** Techo del título de una solicitud de firma (brief común § 2.4: 1–160). */
+const SIGNATURE_TITLE_MAX = 160;
+/** Techo del mensaje de una solicitud de firma (brief común § 2.4: ≤ 1000). */
+const SIGNATURE_MESSAGE_MAX = 1000;
+/** Turno máximo de un firmante (brief común § 1: ≤ 20; los CC llevan 0). */
+const SIGNATURE_MAX_ROUTING_ORDER = 20;
+
+// ───────────────────────────── Errores de firma propagados (§ 2.6) ─────────────────────────────
+
+const docsig = (status: number, key: ErrorKey, propagateDetails = false): MappedError => ({
+  status,
+  key,
+  propagateDetails,
+});
+
+/** Firmante ajeno, inexistente o de otro usuario: 404 sin distinguir (§ 2.3, propiedad). */
+const SIGNATURE_NOT_FOUND_ERRORS: Readonly<Record<string, MappedError>> = {
+  DOCSIG0004: docsig(404, "SIGNATURE_NOT_FOUND"),
+};
+
+/** Estado de la solicitud y del firmante en una acción del portal. */
+const SIGNATURE_STATE_ERRORS: Readonly<Record<string, MappedError>> = {
+  ...SIGNATURE_NOT_FOUND_ERRORS,
+  DOCSIG0007: docsig(409, "SIGNATURE_REQUEST_NOT_ACTIVE"),
+  DOCSIG0008: docsig(409, "SIGNATURE_REQUEST_EXPIRED"),
+  DOCSIG0009: docsig(409, "SIGNATURE_NOT_YOUR_TURN"),
+  DOCSIG0011: docsig(423, "SIGNATURE_SIGNER_LOCKED"),
+};
+
+/**
+ * Rechazos de documents previstos en cada ruta de firma del portal: código `DOCSIG…` → (status exacto,
+ * clave del catálogo con el MISMO código). Un código fuera de la tabla, o con otro status, es un
+ * contrato roto (503). Los `errors` de documents solo se propagan (saneados) en el step-up inválido
+ * (`attempts_left`) y bloqueado (`locked_until`).
+ */
+export const SIGNATURE_ERRORS = {
+  read: SIGNATURE_NOT_FOUND_ERRORS,
+  content: {
+    ...SIGNATURE_NOT_FOUND_ERRORS,
+    DOCSIG0012: docsig(409, "SIGNATURE_NOT_OPENED"),
+  },
+  final: {
+    ...SIGNATURE_NOT_FOUND_ERRORS,
+    DOCSIG0007: docsig(409, "SIGNATURE_REQUEST_NOT_ACTIVE"),
+  },
+  open: SIGNATURE_STATE_ERRORS,
+  stepUp: {
+    ...SIGNATURE_STATE_ERRORS,
+    DOCSIG0010: docsig(429, "SIGNATURE_STEP_UP_LIMIT"),
+    DOCSIG0012: docsig(409, "SIGNATURE_NOT_OPENED"),
+    DOCSIG0016: docsig(503, "SIGNATURE_STEP_UP_UNAVAILABLE"),
+    DOCSIG0018: docsig(423, "SIGNATURE_STEP_UP_LOCKED", true),
+  },
+  act: {
+    ...SIGNATURE_STATE_ERRORS,
+    DOCSIG0012: docsig(409, "SIGNATURE_NOT_OPENED"),
+    DOCSIG0014: docsig(409, "SIGNATURE_DOCUMENT_INTEGRITY"),
+    DOCSIG0016: docsig(503, "SIGNATURE_STEP_UP_UNAVAILABLE"),
+    DOCSIG0017: docsig(422, "SIGNATURE_STEP_UP_INVALID", true),
+    DOCSIG0018: docsig(423, "SIGNATURE_STEP_UP_LOCKED", true),
+  },
+  decline: SIGNATURE_STATE_ERRORS,
+} as const satisfies Readonly<Record<string, Readonly<Record<string, MappedError>>>>;
+
+/** Claves del catálogo de una tabla (para documentar los errores de la ruta en el OpenAPI). */
+export const signatureErrorKeys = (
+  table: Readonly<Record<string, MappedError>>,
+): readonly ErrorKey[] => [...new Set(Object.values(table).map((mapped) => mapped.key))];
+
+/** Traduce un rechazo de documents por (código, status) exactos; `undefined` si no está previsto. */
+const mapCodedRejection = (
+  table: Readonly<Record<string, MappedError>>,
+  status: number,
+  body: Json | null,
+): AppError | undefined => {
+  const code = typeof body?.code === "string" ? body.code : undefined;
+  const mapped = code === undefined ? undefined : table[code];
+  if (mapped === undefined || mapped.status !== status) {
+    return undefined;
+  }
+  return fail(mapped.key, mapped.propagateDetails ? sanitizeDetails(body?.errors) : []);
+};
 
 /** Libera el socket de una respuesta que no se va a consumir. */
 const discardBody = async (response: Response): Promise<void> => {
@@ -284,6 +409,112 @@ export const parseDeliveryState = (
   };
 };
 
+const boundedText = (value: unknown, field: string, min: number, max: number): string => {
+  const text = stringOf(value, field);
+  return text.length >= min && text.length <= max ? text : broken(field);
+};
+
+/**
+ * Vista del firmante (§ 2.3, bandeja/detalle/resultado de acción): SOLO estos campos; cualquier extra
+ * (hashes, IP, UA, nombre tecleado…) se descarta. `expected` = firmante pedido (detalle y acciones).
+ */
+export const parseMySignature = (raw: unknown, field: string, expected?: string): MySignature => {
+  const d = objectOf(raw, field);
+  const signerId = uuidOf(d.signer_id, `${field}.signer_id`);
+  if (expected !== undefined && signerId !== expected.toLowerCase()) {
+    broken(`${field}.signer_id`);
+  }
+  const role = oneOf(d.role, SIGNATURE_ROLE_VALUES, `${field}.role`) as SignatureSignerRole;
+  const routingOrder = nonNegativeIntegerOf(d.routing_order, `${field}.routing_order`);
+  if (routingOrder > SIGNATURE_MAX_ROUTING_ORDER || (role === "CC") !== (routingOrder === 0)) {
+    broken(`${field}.routing_order`);
+  }
+  const message = nullableStringOf(d.message ?? null, `${field}.message`);
+  if (message !== null && message.length > SIGNATURE_MESSAGE_MAX) {
+    broken(`${field}.message`);
+  }
+  return {
+    signerId,
+    requestId: uuidOf(d.request_id, `${field}.request_id`),
+    title: boundedText(d.title, `${field}.title`, 1, SIGNATURE_TITLE_MAX),
+    message,
+    role,
+    status: oneOf(
+      d.status,
+      SIGNATURE_SIGNER_STATUS_VALUES,
+      `${field}.status`,
+    ) as SignatureSignerStatus,
+    requestStatus: oneOf(
+      d.request_status,
+      SIGNATURE_REQUEST_STATUS_VALUES,
+      `${field}.request_status`,
+    ) as SignatureRequestStatus,
+    routing: oneOf(d.routing, SIGNATURE_ROUTING_VALUES, `${field}.routing`) as SignatureRouting,
+    routingOrder,
+    expiresAt: instantOf(d.expires_at, `${field}.expires_at`),
+    viewedAt: nullableInstantOf(d.viewed_at ?? null, `${field}.viewed_at`),
+    actedAt: nullableInstantOf(d.acted_at ?? null, `${field}.acted_at`),
+    declineReasonCode:
+      d.decline_reason_code === undefined || d.decline_reason_code === null
+        ? null
+        : (oneOf(
+            d.decline_reason_code,
+            SIGNATURE_DECLINE_REASON_VALUES,
+            `${field}.decline_reason_code`,
+          ) as SignatureDeclineReason),
+    createdAt: instantOf(d.created_at, `${field}.created_at`),
+    completedAt: nullableInstantOf(d.completed_at ?? null, `${field}.completed_at`),
+  };
+};
+
+/** Bandeja (`data: { items, next_cursor }`). */
+export const parseMySignaturesPage = (raw: unknown): MySignaturesPage => {
+  const d = objectOf(raw, "data");
+  const next = d.next_cursor ?? null;
+  return {
+    items: arrayOf(d.items, "items").map((item, index) =>
+      parseMySignature(item, `items[${String(index)}]`),
+    ),
+    nextCursor:
+      next === null
+        ? null
+        : typeof next === "string" && SIGNATURE_CURSOR_PATTERN.test(next)
+          ? next
+          : broken("next_cursor"),
+  };
+};
+
+export const parseStepUpChallenge = (raw: unknown): StepUpChallenge => {
+  const d = objectOf(raw, "data");
+  return {
+    challengeId: uuidOf(d.challenge_id, "challenge_id"),
+    method: oneOf(d.method, STEP_UP_METHOD_VALUES, "method") as StepUpMethod,
+    expiresAt: instantOf(d.expires_at, "expires_at"),
+  };
+};
+
+/** Lo que cada acción garantiza en su respuesta 200 (si no, contrato roto). */
+const SIGNATURE_ACTION_OUTCOME: Readonly<
+  Record<"open" | "sign" | "approve" | "decline", (signature: MySignature) => boolean>
+> = {
+  open: (signature) => signature.viewedAt !== null,
+  sign: (signature) => signature.status === "SIGNED" && signature.actedAt !== null,
+  approve: (signature) => signature.status === "APPROVED" && signature.actedAt !== null,
+  decline: (signature) =>
+    signature.status === "DECLINED" &&
+    signature.actedAt !== null &&
+    signature.declineReasonCode !== null,
+};
+
+const parseSignatureOutcome = (
+  raw: unknown,
+  signerId: string,
+  action: keyof typeof SIGNATURE_ACTION_OUTCOME,
+): MySignature => {
+  const signature = parseMySignature(raw, "data", signerId);
+  return SIGNATURE_ACTION_OUTCOME[action](signature) ? signature : broken("status");
+};
+
 // ───────────────────────────── Contador del techo técnico ─────────────────────────────
 
 /** Deja pasar el stream y lo corta con error al superar `maxBytes` (marca `exceeded`). */
@@ -334,6 +565,25 @@ const STREAM_TIMEOUT_LOG_CODES = {
   idle: "SELF_DOCUMENT_STREAM_IDLE",
   deadline: "SELF_DOCUMENT_STREAM_DEADLINE",
 } as const;
+
+/** Llamada JSON de firma: rechazos por (código, status) exactos; reintento solo si es idempotente. */
+interface CodedJsonCall<T> {
+  readonly step: string;
+  readonly method: "GET" | "POST";
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly body?: unknown;
+  readonly successStatus: 200 | 201;
+  readonly parse: (data: unknown) => T;
+  readonly errors: Readonly<Record<string, MappedError>>;
+  /** `false` = UN solo intento (escrituras no idempotentes o que consumen el código). */
+  readonly retryTransient: boolean;
+}
+
+/** Resultado de un intento: éxito, o un rechazo de documents ya traducido (no se reintenta). */
+type CodedAttempt<T> =
+  | { readonly kind: "ok"; readonly value: T }
+  | { readonly kind: "mapped"; readonly error: AppError };
 
 export class DocumentsClient implements IDocumentsClient {
   private readonly baseUrl: string;
@@ -460,13 +710,16 @@ export class DocumentsClient implements IDocumentsClient {
     readonly headers: Record<string, string>;
     readonly step: string;
     readonly route: string;
-    readonly errors: ContentErrorKeys;
+    /** Rechazos por status (bóveda, entregas) o por (código, status) exactos (firma, § 2.6). */
+    readonly errors: ContentErrorKeys | { readonly coded: Readonly<Record<string, MappedError>> };
     readonly logRef: Readonly<Record<string, string>>;
   }): Promise<DocumentContentStream> {
     const { url, errors } = spec;
     let response: Response;
     // Controlador del intento que obtuvo el 200: sigue vivo durante el cuerpo (C-3).
     let winner: AbortController | null = null;
+    // Firma: el rechazo de negocio ya traducido (no se reintenta) y el código recibido, para el log.
+    let codedRejection: AppError | undefined;
     try {
       response = await withTransientRetry(rootLogger(), spec.step, async () => {
         // Uno POR INTENTO: abortar el de un intento fallido no afecta al siguiente.
@@ -484,7 +737,20 @@ export class DocumentsClient implements IDocumentsClient {
           winner = controller;
           return candidate;
         }
-        await discardBody(candidate);
+        if ("coded" in errors) {
+          // El cuerpo de error es un envelope JSON pequeño: se lee para conocer el código DOCSIG.
+          const body = (await safeJson(candidate)) as Json | null;
+          codedRejection = mapCodedRejection(errors.coded, candidate.status, body);
+          if (codedRejection !== undefined) {
+            throw new UpstreamError(
+              `rechazo de negocio en ${spec.route}.`,
+              false,
+              candidate.status,
+            );
+          }
+        } else {
+          await discardBody(candidate);
+        }
         throw new UpstreamError(
           `documents respondió ${String(candidate.status)} en ${spec.route}.`,
           isRetryableStatus(candidate.status),
@@ -492,7 +758,10 @@ export class DocumentsClient implements IDocumentsClient {
         );
       });
     } catch (error) {
-      if (error instanceof UpstreamError) {
+      if (codedRejection !== undefined) {
+        throw codedRejection;
+      }
+      if (error instanceof UpstreamError && !("coded" in errors)) {
         if (error.status === 404) {
           throw fail(errors.notFound);
         }
@@ -679,6 +948,222 @@ export class DocumentsClient implements IDocumentsClient {
         409: "SELF_DELIVERY_ACK_NOT_ALLOWED",
         410: "SELF_DELIVERY_NOT_FOUND",
       },
+    });
+  }
+
+  // ───────────────────────────── Firma electrónica (Lote 8.4A) ─────────────────────────────
+
+  /** Cabeceras de las rutas de firma: empleado, usuario de la sesión e IP/UA del navegador (C-8). */
+  private signatureHeaders(apiKey: string, caller: SignatureCaller): Record<string, string> {
+    return {
+      ...this.headers(apiKey, caller.tenantId, caller.employeeId),
+      "x-user-id": caller.userId,
+      ...(caller.clientIp === null ? {} : { "x-client-ip": caller.clientIp }),
+      ...(caller.clientUserAgent === null ? {} : { "x-client-ua": caller.clientUserAgent }),
+    };
+  }
+
+  /** `…/internal/signatures/:signerId` (codificado). */
+  private signatureUrl(signerId: string): string {
+    return `${this.baseUrl}${INTERNAL_PREFIX}/signatures/${encodeURIComponent(signerId)}`;
+  }
+
+  /**
+   * Llamada JSON de firma (§ 2.3/§ 2.6): éxito → valor; rechazo previsto → su error con el MISMO código
+   * `DOCSIG…`; cualquier otra cosa (caída, 401/403 de clave, código no previsto, contrato roto) → 503.
+   * El log solo lleva el paso, el status y el código de documents (nunca cuerpos ni cabeceras).
+   */
+  private async callCoded<T>(spec: CodedJsonCall<T>): Promise<T> {
+    const attempt = async (): Promise<CodedAttempt<T>> => {
+      const headers = { ...spec.headers };
+      if (spec.body !== undefined) {
+        headers["content-type"] = "application/json";
+      }
+      const response = await fetchOnce({
+        url: spec.url,
+        method: spec.method,
+        headers,
+        body: spec.body === undefined ? undefined : JSON.stringify(spec.body),
+        timeoutMs: this.timeoutMs,
+      });
+      const body = (await safeJson(response)) as Json | null;
+      if (response.status === spec.successStatus) {
+        if (body === null || typeof body !== "object" || !("data" in body)) {
+          throw new UpstreamError(`${spec.step}: ${String(spec.successStatus)} sin data.`, false);
+        }
+        try {
+          return { kind: "ok", value: spec.parse(body.data) };
+        } catch (error) {
+          if (error instanceof ContractViolation) {
+            throw new UpstreamError(`${spec.step}: contrato roto en ${error.message}.`, false);
+          }
+          throw error;
+        }
+      }
+      const mapped = mapCodedRejection(spec.errors, response.status, body);
+      if (mapped !== undefined) {
+        return { kind: "mapped", error: mapped };
+      }
+      const code = typeof body?.code === "string" ? body.code : undefined;
+      throw new UpstreamError(
+        `${spec.step}: documents respondió ${String(response.status)}${code === undefined ? "" : ` (${code})`}.`,
+        isRetryableStatus(response.status),
+        response.status,
+      );
+    };
+    let outcome: CodedAttempt<T>;
+    try {
+      outcome = spec.retryTransient
+        ? await withTransientRetry(rootLogger(), spec.step, attempt)
+        : await attempt();
+    } catch (error) {
+      log.error("documents no pudo atender la llamada de firma.", {
+        step: spec.step,
+        status: error instanceof UpstreamError ? error.status : undefined,
+        reason: error instanceof UpstreamError ? error.message : undefined,
+      });
+      throw fail("SELF_UPSTREAM_UNAVAILABLE");
+    }
+    if (outcome.kind === "mapped") {
+      throw outcome.error;
+    }
+    return outcome.value;
+  }
+
+  async listMySignatures(
+    caller: SignatureCaller,
+    query: MySignaturesQuery,
+  ): Promise<MySignaturesPage> {
+    const search = new URLSearchParams({ scope: query.scope });
+    if (query.cursor !== undefined) {
+      search.set("cursor", query.cursor);
+    }
+    return this.callCoded({
+      step: "documents:listMySignatures",
+      method: "GET",
+      url: `${this.baseUrl}${INTERNAL_PREFIX}/signatures?${search.toString()}`,
+      headers: this.signatureHeaders(this.readKey, caller),
+      successStatus: 200,
+      parse: parseMySignaturesPage,
+      errors: {},
+      retryTransient: true,
+    });
+  }
+
+  async getMySignature(caller: SignatureCaller, signerId: string): Promise<MySignature> {
+    return this.callCoded({
+      step: "documents:getMySignature",
+      method: "GET",
+      url: this.signatureUrl(signerId),
+      headers: this.signatureHeaders(this.readKey, caller),
+      successStatus: 200,
+      parse: (data) => parseMySignature(data, "data", signerId),
+      errors: SIGNATURE_ERRORS.read,
+      retryTransient: true,
+    });
+  }
+
+  async openMySignatureContent(
+    caller: SignatureCaller,
+    signerId: string,
+    variant: SignatureContentVariant,
+  ): Promise<DocumentContentStream> {
+    const suffix = variant === "final" ? "/final/content" : "/content";
+    return this.streamContent({
+      url: `${this.signatureUrl(signerId)}${suffix}`,
+      // LECTURA (§ 2.3): la versión congelada (exige `open` previo) o el PDF sellado (COMPLETED).
+      headers: this.signatureHeaders(this.readKey, caller),
+      step: variant === "final" ? "documents:openMySignatureFinal" : "documents:openMySignature",
+      route: `/internal/signatures/:signerId${suffix}`,
+      errors: { coded: variant === "final" ? SIGNATURE_ERRORS.final : SIGNATURE_ERRORS.content },
+      logRef: { signerId },
+    });
+  }
+
+  async openMySignature(caller: SignatureCaller, signerId: string): Promise<MySignature> {
+    return this.callCoded({
+      step: "documents:openMySignature",
+      method: "POST",
+      url: `${this.signatureUrl(signerId)}/open`,
+      // ESCRITURA; idempotente en documents (solo la primera vez fija `viewed_at`).
+      headers: this.signatureHeaders(this.uploadKey, caller),
+      successStatus: 200,
+      parse: (data) => parseSignatureOutcome(data, signerId, "open"),
+      errors: SIGNATURE_ERRORS.open,
+      retryTransient: true,
+    });
+  }
+
+  async startMySignatureStepUp(
+    caller: SignatureCaller,
+    signerId: string,
+  ): Promise<StepUpChallenge> {
+    return this.callCoded({
+      step: "documents:startMySignatureStepUp",
+      method: "POST",
+      url: `${this.signatureUrl(signerId)}/step-up`,
+      headers: this.signatureHeaders(this.uploadKey, caller),
+      successStatus: 201,
+      parse: parseStepUpChallenge,
+      errors: SIGNATURE_ERRORS.stepUp,
+      retryTransient: false,
+    });
+  }
+
+  async signMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: SignInput,
+  ): Promise<MySignature> {
+    return this.callCoded({
+      step: "documents:signMySignature",
+      method: "POST",
+      url: `${this.signatureUrl(signerId)}/sign`,
+      headers: this.signatureHeaders(this.uploadKey, caller),
+      body: { challenge_id: input.challengeId, code: input.code, typed_name: input.typedName },
+      successStatus: 200,
+      parse: (data) => parseSignatureOutcome(data, signerId, "sign"),
+      errors: SIGNATURE_ERRORS.act,
+      retryTransient: false,
+    });
+  }
+
+  async approveMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: ApproveInput,
+  ): Promise<MySignature> {
+    return this.callCoded({
+      step: "documents:approveMySignature",
+      method: "POST",
+      url: `${this.signatureUrl(signerId)}/approve`,
+      headers: this.signatureHeaders(this.uploadKey, caller),
+      body: { challenge_id: input.challengeId, code: input.code },
+      successStatus: 200,
+      parse: (data) => parseSignatureOutcome(data, signerId, "approve"),
+      errors: SIGNATURE_ERRORS.act,
+      retryTransient: false,
+    });
+  }
+
+  async declineMySignature(
+    caller: SignatureCaller,
+    signerId: string,
+    input: DeclineInput,
+  ): Promise<MySignature> {
+    return this.callCoded({
+      step: "documents:declineMySignature",
+      method: "POST",
+      url: `${this.signatureUrl(signerId)}/decline`,
+      headers: this.signatureHeaders(this.uploadKey, caller),
+      body: {
+        reason_code: input.reasonCode,
+        ...(input.comment === null ? {} : { comment: input.comment }),
+      },
+      successStatus: 200,
+      parse: (data) => parseSignatureOutcome(data, signerId, "decline"),
+      errors: SIGNATURE_ERRORS.decline,
+      retryTransient: false,
     });
   }
 

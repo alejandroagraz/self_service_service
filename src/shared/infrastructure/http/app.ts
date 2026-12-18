@@ -31,6 +31,7 @@ import { container, TOKENS } from "../../container";
 import { childLogger } from "../../logger/logger";
 import { registerEnpsPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/enps-portal.routes";
 import { registerDocumentsPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/documents-portal.routes";
+import { registerSignaturesPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/signatures-portal.routes";
 import { registerOvertimePortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/overtime-portal.routes";
 import { registerSelfPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/self-portal.routes";
 import { registerAuthentication } from "./middlewares/authentication.middleware";
@@ -189,6 +190,7 @@ export const createHttpApp = async (deps: HttpAppDeps): Promise<FastifyInstance>
       registerSelfPortalRoutes(scope);
       registerOvertimePortalRoutes(scope);
       registerDocumentsPortalRoutes(scope);
+      registerSignaturesPortalRoutes(scope);
       registerEnpsPortalRoutes(scope);
       registerOpenapiDocumentRoute(scope, openapi);
     },

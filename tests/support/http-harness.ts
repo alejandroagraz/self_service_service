@@ -9,8 +9,8 @@
  *     (`/payroll/internal/payslips`), de absences (`/absences/internal/leave-balance`,
  *     `employee-month-absences` y `employee-requests`) y de documents
  *     (`/documents/internal/:id/content` y, desde el Lote 4.5A, `evidence`, `evidence/verify`,
- *     `upload-policy` y `employees/:id/documents`; desde el Lote 8.3B, `employees/:id/deliveries…`; más
- *     `evidence-access` de people) y de talent
+ *     `upload-policy` y `employees/:id/documents`; desde el Lote 8.3B, `employees/:id/deliveries…`; desde
+ *     el Lote 8.4A, `signatures…`; más `evidence-access` de people) y de talent
  *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B) y de people interno
  *     (`/people/internal/self-custom-fields`, Lote 8.1). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
@@ -346,6 +346,17 @@ export interface UpstreamState {
     deliveryAcknowledge: UpstreamResponse;
     /** `…/deliveries/:id/content`: con `pdf` y status 200 responde el binario; si no, JSON de error. */
     deliveryContent: { status: number; pdf?: Buffer; headers?: Record<string, string> };
+    /** Firma electrónica del Lote 8.4A (`/internal/signatures…`). */
+    signatures: UpstreamResponse;
+    signatureDetail: UpstreamResponse;
+    signatureOpen: UpstreamResponse;
+    signatureStepUp: UpstreamResponse;
+    signatureSign: UpstreamResponse;
+    signatureApprove: UpstreamResponse;
+    signatureDecline: UpstreamResponse;
+    /** `…/signatures/:id/content` y `…/final/content`: binario con 200 y `pdf`; si no, `body` JSON. */
+    signatureContent: SignatureContentStub;
+    signatureFinalContent: SignatureContentStub;
   };
   /** Peticiones recibidas en esas rutas (cabeceras de confianza y cuerpo CRUDO). */
   documentsApiCalls: DocumentsApiCall[];
@@ -390,6 +401,14 @@ export interface TalentCall {
   readonly contentType: string | undefined;
 }
 
+/** Respuesta simulada de una descarga de firma: binario (200 + `pdf`) o envelope de error (`body`). */
+export interface SignatureContentStub {
+  readonly status: number;
+  readonly pdf?: Buffer;
+  readonly headers?: Record<string, string>;
+  readonly body?: unknown;
+}
+
 export interface DocumentsApiCall {
   readonly method: string;
   readonly path: string;
@@ -402,6 +421,10 @@ export interface DocumentsApiCall {
   readonly contentType: string | undefined;
   readonly contentLength: string | undefined;
   readonly authorization: string | undefined;
+  /** Cabeceras de la firma (Lote 8.4A): usuario de la sesión e IP/UA del navegador. */
+  readonly userId: string | undefined;
+  readonly clientIp: string | undefined;
+  readonly clientUa: string | undefined;
   readonly body: Buffer;
 }
 
@@ -475,6 +498,9 @@ const EMPLOYEE_DOCUMENTS_PATH = /^\/api\/v1\/documents\/internal\/employees\/([^
 const EMPLOYEE_DELIVERIES_PATH = /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/deliveries$/;
 const EMPLOYEE_DELIVERY_ACTION_PATH =
   /^\/api\/v1\/documents\/internal\/employees\/([^/]+)\/deliveries\/([^/]+)\/(open|acknowledge|content)$/;
+const SIGNATURES_PATH = "/api/v1/documents/internal/signatures";
+const SIGNATURE_PATH =
+  /^\/api\/v1\/documents\/internal\/signatures\/([^/]+)(\/open|\/step-up|\/sign|\/approve|\/decline|\/content|\/final\/content)?$/;
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -525,8 +551,10 @@ const handleDocumentsApi = (
 ): boolean => {
   const route = `${req.method ?? "GET"} ${url.pathname}`;
   const deliveryAction = EMPLOYEE_DELIVERY_ACTION_PATH.exec(url.pathname)?.[3];
+  const signatureMatch = SIGNATURE_PATH.exec(url.pathname);
+  const signatureAction = signatureMatch === null ? undefined : (signatureMatch[2] ?? "");
   let response: UpstreamResponse | undefined;
-  let pdf: { status: number; pdf?: Buffer; headers?: Record<string, string> } | undefined;
+  let pdf: SignatureContentStub | undefined;
   if (route === `POST ${DOCUMENTS_INTERNAL}/evidence`) {
     response = state.documentsApi.evidence;
   } else if (route === `POST ${DOCUMENTS_INTERNAL}/evidence/verify`) {
@@ -545,6 +573,23 @@ const handleDocumentsApi = (
     response = state.documentsApi.deliveryAcknowledge;
   } else if (req.method === "GET" && deliveryAction === "content") {
     pdf = state.documentsApi.deliveryContent;
+  } else if (route === `GET ${SIGNATURES_PATH}`) {
+    response = state.documentsApi.signatures;
+  } else if (req.method === "GET" && signatureAction === "") {
+    response = state.documentsApi.signatureDetail;
+  } else if (req.method === "GET" && signatureAction === "/content") {
+    pdf = state.documentsApi.signatureContent;
+  } else if (req.method === "GET" && signatureAction === "/final/content") {
+    pdf = state.documentsApi.signatureFinalContent;
+  } else if (req.method === "POST" && signatureAction !== undefined) {
+    const byAction: Readonly<Record<string, UpstreamResponse>> = {
+      "/open": state.documentsApi.signatureOpen,
+      "/step-up": state.documentsApi.signatureStepUp,
+      "/sign": state.documentsApi.signatureSign,
+      "/approve": state.documentsApi.signatureApprove,
+      "/decline": state.documentsApi.signatureDecline,
+    };
+    response = byAction[signatureAction];
   }
   if (response === undefined && pdf === undefined) {
     return false;
@@ -561,6 +606,9 @@ const handleDocumentsApi = (
     contentType: headerOf(req, "content-type"),
     contentLength: headerOf(req, "content-length"),
     authorization: headerOf(req, "authorization"),
+    userId: headerOf(req, "x-user-id"),
+    clientIp: headerOf(req, "x-client-ip"),
+    clientUa: headerOf(req, "x-client-ua"),
     body: rawBody,
   });
   if (pdf !== undefined) {
@@ -572,7 +620,7 @@ const handleDocumentsApi = (
       });
       res.end(pdf.pdf);
     } else {
-      send(res, pdf.status, { success: false, code: "DOCDST0000", data: null });
+      send(res, pdf.status, pdf.body ?? { success: false, code: "DOCDST0000", data: null });
     }
     return true;
   }
@@ -974,6 +1022,15 @@ export const buildHarness = async (): Promise<Harness> => {
       deliveryOpen: UNAVAILABLE,
       deliveryAcknowledge: UNAVAILABLE,
       deliveryContent: { status: 503 },
+      signatures: UNAVAILABLE,
+      signatureDetail: UNAVAILABLE,
+      signatureOpen: UNAVAILABLE,
+      signatureStepUp: UNAVAILABLE,
+      signatureSign: UNAVAILABLE,
+      signatureApprove: UNAVAILABLE,
+      signatureDecline: UNAVAILABLE,
+      signatureContent: { status: 503 },
+      signatureFinalContent: { status: 503 },
     },
     documentsApiCalls: [],
     evidenceAccess: UNAVAILABLE,

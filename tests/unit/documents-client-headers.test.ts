@@ -9,6 +9,10 @@
  *
  * Lote 8.3B (D-8.3-9): además, QUÉ clave usa cada llamada. Las entregas usan la de LECTURA para la
  * lista y el contenido y la de ESCRITURA SOLO para `open` y `acknowledge`.
+ *
+ * Lote 8.4A (brief común § 2.3): la firma usa la de LECTURA en bandeja, detalle y descargas y la de
+ * ESCRITURA en `open`, `step-up`, `sign`, `approve` y `decline`; todas llevan `x-employee-id` y
+ * `x-user-id`, y `x-client-ip` / `x-client-ua` solo si el llamador las trae.
  */
 import "../support/test-env";
 
@@ -27,6 +31,7 @@ let baseUrl = "";
 const received: { method: string; path: string; headers: IncomingHttpHeaders }[] = [];
 
 const READ_KEY = "read-key";
+const SIGNATURE_USER = randomUUID();
 const UPLOAD_KEY = "upload-key";
 
 const newClient = (): DocumentsClient =>
@@ -72,6 +77,32 @@ const callEveryMethod = async (client: DocumentsClient): Promise<void> => {
   delivery.stream.resume();
   await finished(delivery.stream);
   await client.acknowledgeDelivery(caller, randomUUID()).catch(ignore);
+
+  const signer = {
+    ...caller,
+    userId: SIGNATURE_USER,
+    clientIp: "203.0.113.9",
+    clientUserAgent: "UA",
+  };
+  const signerId = randomUUID();
+  await client.listMySignatures(signer, { scope: "pending" }).catch(ignore);
+  await client.getMySignature(signer, signerId).catch(ignore);
+  await client.openMySignature(signer, signerId).catch(ignore);
+  for (const variant of ["original", "final"] as const) {
+    const content = await client.openMySignatureContent(signer, signerId, variant);
+    content.stream.resume();
+    await finished(content.stream);
+  }
+  await client.startMySignatureStepUp(signer, signerId).catch(ignore);
+  const proof = { challengeId: randomUUID(), code: "123456" };
+  await client.signMySignature(signer, signerId, { ...proof, typedName: "Ana" }).catch(ignore);
+  await client.approveMySignature(signer, signerId, proof).catch(ignore);
+  await client
+    .declineMySignature({ ...signer, clientIp: null, clientUserAgent: null }, signerId, {
+      reasonCode: "OTHER",
+      comment: null,
+    })
+    .catch(ignore);
 };
 
 before(async () => {
@@ -106,7 +137,7 @@ test("C-7: ningún método de DocumentsClient envía x-acting-user-id (ni author
   received.length = 0;
   await callEveryMethod(newClient());
 
-  assert.equal(received.length, 10, received.map((call) => call.path).join(", "));
+  assert.equal(received.length, 19, received.map((call) => call.path).join(", "));
   for (const call of received) {
     assert.equal(call.headers["x-acting-user-id"], undefined, call.path);
     assert.equal(call.headers.authorization, undefined, call.path);
@@ -122,7 +153,7 @@ const templateOf = (method: string, path: string): string =>
     .split("?", 1)[0]
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, ":id")}`;
 
-test("D-8.3-9 / C7: clave de LECTURA o de ESCRITURA por llamada; escritura SOLO en evidencias, open y acknowledge", async () => {
+test("D-8.3-9 / C7 / 8.4A: clave de LECTURA o de ESCRITURA por llamada; escritura SOLO en evidencias, acciones de entrega y acciones de firma", async () => {
   received.length = 0;
   await callEveryMethod(newClient());
 
@@ -142,9 +173,42 @@ test("D-8.3-9 / C7: clave de LECTURA o de ESCRITURA por llamada; escritura SOLO 
     [`POST ${P}/employees/:id/deliveries/:id/open`, UPLOAD_KEY],
     [`GET ${P}/employees/:id/deliveries/:id/content`, READ_KEY],
     [`POST ${P}/employees/:id/deliveries/:id/acknowledge`, UPLOAD_KEY],
+    [`GET ${P}/signatures`, READ_KEY],
+    [`GET ${P}/signatures/:id`, READ_KEY],
+    [`POST ${P}/signatures/:id/open`, UPLOAD_KEY],
+    [`GET ${P}/signatures/:id/content`, READ_KEY],
+    [`GET ${P}/signatures/:id/final/content`, READ_KEY],
+    [`POST ${P}/signatures/:id/step-up`, UPLOAD_KEY],
+    [`POST ${P}/signatures/:id/sign`, UPLOAD_KEY],
+    [`POST ${P}/signatures/:id/approve`, UPLOAD_KEY],
+    [`POST ${P}/signatures/:id/decline`, UPLOAD_KEY],
   ]);
   // Las entregas llevan el empleado en la RUTA (§ 6.7), no en `x-employee-id`.
   for (const call of received.filter((c) => c.path.includes("/deliveries"))) {
     assert.equal(call.headers["x-employee-id"], undefined, call.path);
+  }
+});
+
+test("Lote 8.4A: la firma lleva x-employee-id y x-user-id; IP y UA solo si el llamador las trae", async () => {
+  received.length = 0;
+  await callEveryMethod(newClient());
+
+  const signatures = received.filter((call) => call.path.includes("/signatures"));
+  assert.equal(signatures.length, 9);
+  for (const call of signatures) {
+    assert.equal(typeof call.headers["x-employee-id"], "string", call.path);
+    assert.equal(call.headers["x-user-id"], SIGNATURE_USER, call.path);
+  }
+  const decline = signatures[signatures.length - 1];
+  assert.equal(decline.headers["x-client-ip"], undefined, "null → sin cabecera");
+  assert.equal(decline.headers["x-client-ua"], undefined, "null → sin cabecera");
+  for (const call of signatures.slice(0, -1)) {
+    assert.equal(call.headers["x-client-ip"], "203.0.113.9", call.path);
+    assert.equal(call.headers["x-client-ua"], "UA", call.path);
+  }
+  // Las demás rutas no llevan las cabeceras de la firma.
+  for (const call of received.filter((c) => !c.path.includes("/signatures"))) {
+    assert.equal(call.headers["x-user-id"], undefined, call.path);
+    assert.equal(call.headers["x-client-ip"], undefined, call.path);
   }
 });

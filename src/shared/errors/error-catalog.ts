@@ -1,6 +1,7 @@
 /**
  * Diccionario centralizado de errores (Zero Hardcoding, rulebook 4.4 / 4.9).
- * Formato del código: SSV[MODULO][SECUENCIAL] — ej. `SSVCLK0001`.
+ * Formato del código: SSV[MODULO][SECUENCIAL] — ej. `SSVCLK0001`. Única excepción: la sección SIG
+ * (firma electrónica, Lote 8.4A), que propaga los códigos `DOCSIG…` de documents (brief común § 2.6).
  *
  * Los mensajes van en castellano porque terminan expuestos al usuario final del frontend_rrhh;
  * los identificadores técnicos (claves, códigos) van en inglés según NAMING_CONVENTIONS.md.
@@ -271,6 +272,74 @@ export const ERRORS = define({
     code: "SSVDOC0010",
     message: "Tipo de fichero no admitido para la evidencia.",
     statusCode: 415,
+  },
+
+  // ===== SIG — firma electrónica del portal (Lote 8.4A; autoridad: documents) =====
+  // EXCEPCIÓN al formato `SSV…` (brief común § 2.6): los rechazos de documents en las rutas
+  // `/me/signatures…` se propagan con el MISMO código `DOCSIG…` y el mismo status, de modo que el portal
+  // y la administración comparten un único catálogo de firma. Solo los previstos para cada ruta
+  // (`SIGNATURE_ERRORS` de `documents-client.ts`); cualquier otro rechazo es contrato roto (503
+  // `SSVSLF0002`). Ninguno lleva el título, el nombre tecleado, el comentario ni el código OTP.
+  // Firmante ajeno (otro empleado u otro usuario), inexistente o de otro tenant: no se distingue.
+  SIGNATURE_NOT_FOUND: {
+    code: "DOCSIG0004",
+    message: "La solicitud de firma no existe.",
+    statusCode: 404,
+  },
+  SIGNATURE_REQUEST_NOT_ACTIVE: {
+    code: "DOCSIG0007",
+    message: "La solicitud de firma ya no está activa.",
+    statusCode: 409,
+  },
+  // documents ya confirmó la transición a EXPIRED (caducidad perezosa) antes de responder.
+  SIGNATURE_REQUEST_EXPIRED: {
+    code: "DOCSIG0008",
+    message: "La solicitud de firma ha caducado.",
+    statusCode: 409,
+  },
+  SIGNATURE_NOT_YOUR_TURN: {
+    code: "DOCSIG0009",
+    message: "Todavía no es tu turno en esta solicitud de firma.",
+    statusCode: 409,
+  },
+  // Tope de retos de step-up del firmante (≤ 10 por firmante).
+  SIGNATURE_STEP_UP_LIMIT: {
+    code: "DOCSIG0010",
+    message: "Has pedido demasiados códigos de verificación para esta firma.",
+    statusCode: 429,
+  },
+  SIGNATURE_SIGNER_LOCKED: {
+    code: "DOCSIG0011",
+    message: "Tu participación en esta firma está bloqueada por demasiados intentos fallidos.",
+    statusCode: 423,
+  },
+  // `content`, `step-up`, `sign` y `approve` exigen el `open` previo (v2 § 4).
+  SIGNATURE_NOT_OPENED: {
+    code: "DOCSIG0012",
+    message: "Abre y revisa el documento antes de continuar.",
+    statusCode: 409,
+  },
+  SIGNATURE_DOCUMENT_INTEGRITY: {
+    code: "DOCSIG0014",
+    message: "El documento no supera la comprobación de integridad; no se puede firmar.",
+    statusCode: 409,
+  },
+  SIGNATURE_STEP_UP_UNAVAILABLE: {
+    code: "DOCSIG0016",
+    message: "La verificación de identidad no está disponible; inténtalo de nuevo en unos minutos.",
+    statusCode: 503,
+  },
+  // `errors` lleva `{ field: "attempts_left", issue: "<n>" }` tal como lo da documents.
+  SIGNATURE_STEP_UP_INVALID: {
+    code: "DOCSIG0017",
+    message: "El código de verificación no es válido.",
+    statusCode: 422,
+  },
+  // `errors` lleva `{ field: "locked_until", issue: "<instante>" }` tal como lo da documents.
+  SIGNATURE_STEP_UP_LOCKED: {
+    code: "DOCSIG0018",
+    message: "La verificación de identidad está bloqueada temporalmente por demasiados fallos.",
+    statusCode: 423,
   },
 
   // ===== ENP — encuestas eNPS anónimas (GAP-048, Lote 4.6B; autoridad: talent) =====
