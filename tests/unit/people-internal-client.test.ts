@@ -93,7 +93,7 @@ beforeEach(() => {
 });
 
 const client = (timeoutMs = TIMEOUT_MS): PeopleInternalClient =>
-  new PeopleInternalClient(baseUrl, READ_KEY, timeoutMs);
+  new PeopleInternalClient(baseUrl, READ_KEY, "clave-escritura-people", timeoutMs);
 
 const ok = (items: unknown): Scripted => ({
   status: 200,
@@ -254,4 +254,80 @@ for (const status of [400, 401, 403, 404]) {
 test("timeout → 503", async () => {
   script = () => ({ ...ok([VALID]), delayMs: 400 });
   await rejectsUnavailable(client(100).getSelfCustomFields(TENANT, EMPLOYEE));
+});
+
+// ───────────────────────────── Procesos (Lote 8.5A) ─────────────────────────────
+
+const WRITE_KEY = "clave-escritura-people";
+const TASK = randomUUID();
+const SELF_TASKS = { success: true, data: { instances: [] } };
+const TEAM_TASKS = { success: true, data: { members: [] } };
+const COMPLETED = {
+  success: true,
+  data: { taskId: TASK, status: "COMPLETED", instanceStatus: "ACTIVE" },
+};
+
+test("procesos: lecturas con la clave de LECTURA y completar con la de ESCRITURA (sin token)", async () => {
+  script = (request) => ({
+    status: 200,
+    body: request.url.startsWith("/api/v1/people/internal/team-tasks")
+      ? TEAM_TASKS
+      : request.method === "POST"
+        ? COMPLETED
+        : SELF_TASKS,
+  });
+  assert.deepEqual(await client().getSelfTasks(TENANT, EMPLOYEE), []);
+  assert.deepEqual(await client().getTeamTasks(TENANT, EMPLOYEE), []);
+  assert.deepEqual(await client().completeSelfTask(TENANT, EMPLOYEE, TASK, null), {
+    taskId: TASK,
+    status: "COMPLETED",
+    instanceStatus: "ACTIVE",
+  });
+  assert.deepEqual(
+    received.map((r) => [r.method, r.url, r.headers["x-internal-api-key"]]),
+    [
+      ["GET", `/api/v1/people/internal/self-tasks?employeeId=${EMPLOYEE}`, READ_KEY],
+      ["GET", `/api/v1/people/internal/team-tasks?managerEmployeeId=${EMPLOYEE}`, READ_KEY],
+      ["POST", `/api/v1/people/internal/self-tasks/${TASK}/complete`, WRITE_KEY],
+    ],
+  );
+  for (const request of received) {
+    assert.equal(request.headers["x-service-name"], "self-service");
+    assert.equal(request.headers["x-tenant-id"], TENANT);
+    assert.equal(request.headers.authorization, undefined);
+  }
+});
+
+test("procesos: lectura con people caído → 503 tras el reintento acotado", async () => {
+  script = () => ({ status: 503, body: { success: false, code: "PPLCOM0004", data: null } });
+  await rejectsUnavailable(client().getSelfTasks(TENANT, EMPLOYEE));
+  assert.equal(received.length, 3);
+});
+
+test("procesos: timeout al completar → 503 con UN solo intento (no idempotente)", async () => {
+  script = () => ({ status: 200, body: COMPLETED, delayMs: 400 });
+  await rejectsUnavailable(client(100).completeSelfTask(TENANT, EMPLOYEE, TASK, "nota"));
+  assert.equal(received.length, 1);
+});
+
+test("procesos: timeout de lectura → 503 tras reintentar", async () => {
+  script = () => ({ status: 200, body: TEAM_TASKS, delayMs: 400 });
+  await rejectsUnavailable(client(100).getTeamTasks(TENANT, EMPLOYEE));
+  assert.equal(received.length, 3);
+});
+
+test("procesos: 409 PPLPRC0008 de people → mismo código y status, sin reintento", async () => {
+  script = () => ({
+    status: 409,
+    body: { success: false, code: "PPLPRC0008", message: "texto de people", data: null },
+  });
+  await assert.rejects(
+    client().completeSelfTask(TENANT, EMPLOYEE, TASK, null),
+    (error: unknown) =>
+      error instanceof AppError &&
+      error.code === "PPLPRC0008" &&
+      error.statusCode === 409 &&
+      error.message !== "texto de people",
+  );
+  assert.equal(received.length, 1);
 });
