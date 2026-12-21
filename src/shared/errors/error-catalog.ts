@@ -1,7 +1,8 @@
 /**
  * Diccionario centralizado de errores (Zero Hardcoding, rulebook 4.4 / 4.9).
- * Formato del código: SSV[MODULO][SECUENCIAL] — ej. `SSVCLK0001`. Única excepción: la sección SIG
- * (firma electrónica, Lote 8.4A), que propaga los códigos `DOCSIG…` de documents (brief común § 2.6).
+ * Formato del código: SSV[MODULO][SECUENCIAL] — ej. `SSVCLK0001`. Excepciones: la sección SIG
+ * (firma electrónica, Lote 8.4A), que propaga los códigos `DOCSIG…` de documents (brief común § 2.6), y
+ * la sección PRC (tareas de procesos, Lote 8.5A), que propaga los códigos `PPL…` de people.
  *
  * Los mensajes van en castellano porque terminan expuestos al usuario final del frontend_rrhh;
  * los identificadores técnicos (claves, códigos) van en inglés según NAMING_CONVENTIONS.md.
@@ -362,6 +363,27 @@ export const ERRORS = define({
     code: "SSVENP0003",
     message: "La encuesta no admite respuestas: no está abierta o está fuera de plazo.",
     statusCode: 422,
+  },
+
+  // ===== PRC — tareas de procesos del portal (Lote 8.5A; autoridad: people) =====
+  // EXCEPCIÓN al formato `SSV…`, como SIG (brief común § 4.3): los rechazos 404/409/422 de people en
+  // `/me/tasks…` y `/me/team-tasks` se propagan con su MISMO código `PPL…` y status. Estos dos son los
+  // previstos por el contrato; cualquier otro código de dominio de people con esos status también se
+  // propaga tal cual con un mensaje genérico del BFF (`people-internal-client.ts`). Nunca llevan el
+  // título, la descripción ni la nota de la tarea.
+  // La tarea no existe, no está liberada o el empleado no resuelve ningún hueco abierto (o su ficha no
+  // tiene usuario): no se distingue (anti-IDOR).
+  PROCESS_TASK_NOT_FOUND: {
+    code: "PPLPRC0002",
+    message: "La tarea no existe o no está asignada a usted.",
+    statusCode: 404,
+  },
+  // La tarea ya no admite completarse (ya completada, cancelada o con un hueco sin resolver que bloquea
+  // el cierre).
+  PROCESS_TASK_INVALID_TRANSITION: {
+    code: "PPLPRC0008",
+    message: "La tarea ya no admite esta acción en su estado actual.",
+    statusCode: 409,
   },
 
   // ===== CGR — celebration greetings (felicitaciones sociales del portal, por tenant) =====

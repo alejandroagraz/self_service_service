@@ -12,7 +12,8 @@
  *     `upload-policy` y `employees/:id/documents`; desde el Lote 8.3B, `employees/:id/deliveries…`; desde
  *     el Lote 8.4A, `signatures…`; más `evidence-access` de people) y de talent
  *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B) y de people interno
- *     (`/people/internal/self-custom-fields`, Lote 8.1). Los clientes REALES (`IdentityClient`, `PeopleClient`,
+ *     (`/people/internal/self-custom-fields`, Lote 8.1; `self-tasks`, `self-tasks/:id/complete` y
+ *     `team-tasks`, Lote 8.5A). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
  *     hablan por red, así que también se prueban su parseo y su mapeo de errores, sin depender de los
  *     servicios reales (que otros agentes están ampliando).
@@ -376,6 +377,18 @@ export interface UpstreamState {
   selfCustomFields: UpstreamResponse;
   /** Peticiones recibidas en esa ruta (cabeceras de confianza y query). */
   selfCustomFieldsCalls: PeopleInternalCall[];
+  /**
+   * Respuestas de las rutas internas de procesos de people (Lote 8.5A): `self-tasks`,
+   * `self-tasks/:taskId/complete` (función: según el id y el cuerpo) y `team-tasks`.
+   */
+  processTasks: {
+    selfTasks: UpstreamResponse;
+    complete:
+      UpstreamResponse | ((taskId: string, body: Record<string, unknown>) => UpstreamResponse);
+    teamTasks: UpstreamResponse;
+  };
+  /** Peticiones recibidas en esas rutas (cabeceras de confianza, query y cuerpo). */
+  processTaskCalls: WorkSessionCall[];
 }
 
 export interface PeopleInternalCall {
@@ -501,6 +514,10 @@ const EMPLOYEE_DELIVERY_ACTION_PATH =
 const SIGNATURES_PATH = "/api/v1/documents/internal/signatures";
 const SIGNATURE_PATH =
   /^\/api\/v1\/documents\/internal\/signatures\/([^/]+)(\/open|\/step-up|\/sign|\/approve|\/decline|\/content|\/final\/content)?$/;
+
+const SELF_TASKS_PATH = "/api/v1/people/internal/self-tasks";
+const TEAM_TASKS_PATH = "/api/v1/people/internal/team-tasks";
+const SELF_TASK_COMPLETE_PATH = /^\/api\/v1\/people\/internal\/self-tasks\/([^/]+)\/complete$/;
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -871,6 +888,25 @@ const handle = (
     send(res, state.selfCustomFields.status, state.selfCustomFields.body);
     return;
   }
+  if (url.pathname === SELF_TASKS_PATH || url.pathname === TEAM_TASKS_PATH) {
+    state.processTaskCalls.push(trustedCallOf(req, url, parseBody(rawBody)));
+    const response =
+      url.pathname === SELF_TASKS_PATH
+        ? state.processTasks.selfTasks
+        : state.processTasks.teamTasks;
+    send(res, response.status, response.body);
+    return;
+  }
+  const completeMatch = SELF_TASK_COMPLETE_PATH.exec(url.pathname);
+  if (completeMatch !== null && req.method === "POST") {
+    const body = parseBody(rawBody);
+    state.processTaskCalls.push(trustedCallOf(req, url, body));
+    const scripted = state.processTasks.complete;
+    const response =
+      typeof scripted === "function" ? scripted(completeMatch[1] ?? "", body ?? {}) : scripted;
+    send(res, response.status, response.body);
+    return;
+  }
   if (url.pathname === "/api/v1/absences/internal/leave-balance") {
     send(res, 200, {
       success: true,
@@ -1038,6 +1074,8 @@ export const buildHarness = async (): Promise<Harness> => {
     talentCalls: [],
     selfCustomFields: { status: 200, body: { success: true, data: { items: [] } } },
     selfCustomFieldsCalls: [],
+    processTasks: { selfTasks: UNAVAILABLE, complete: UNAVAILABLE, teamTasks: UNAVAILABLE },
+    processTaskCalls: [],
   };
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -1066,7 +1104,7 @@ export const buildHarness = async (): Promise<Harness> => {
   container.registerInstance(TOKENS.PeopleClient, new PeopleClient(baseUrl, UPSTREAM_TIMEOUT_MS));
   container.registerInstance(
     TOKENS.PeopleInternalClient,
-    new PeopleInternalClient(baseUrl, key, UPSTREAM_TIMEOUT_MS),
+    new PeopleInternalClient(baseUrl, key, TEST_TIME_WRITE_KEY, UPSTREAM_TIMEOUT_MS),
   );
   container.registerInstance(
     TOKENS.PayrollClient,

@@ -34,6 +34,7 @@ import { registerDocumentsPortalRoutes } from "../../../modules/self-portal/infr
 import { registerSignaturesPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/signatures-portal.routes";
 import { registerOvertimePortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/overtime-portal.routes";
 import { registerSelfPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/self-portal.routes";
+import { registerTasksPortalRoutes } from "../../../modules/self-portal/infrastructure/http/routes/tasks-portal.routes";
 import { registerAuthentication } from "./middlewares/authentication.middleware";
 import {
   OPENAPI_DOCUMENT_PATH,
@@ -192,6 +193,7 @@ export const createHttpApp = async (deps: HttpAppDeps): Promise<FastifyInstance>
       registerDocumentsPortalRoutes(scope);
       registerSignaturesPortalRoutes(scope);
       registerEnpsPortalRoutes(scope);
+      registerTasksPortalRoutes(scope);
       registerOpenapiDocumentRoute(scope, openapi);
     },
     { prefix: API_PREFIX },

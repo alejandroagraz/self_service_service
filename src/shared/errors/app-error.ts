@@ -62,4 +62,14 @@ export const fail = (key: ErrorKey, details: ErrorDetail[] = []): AppError => {
   return new Ctor(definition, details);
 };
 
+/**
+ * Fábrica a partir de una definición que NO está en el catálogo: solo para propagar el código de un
+ * hermano tal cual (procesos de people, Lote 8.5A). El mensaje lo fija SIEMPRE el BFF (nunca el texto
+ * del hermano) y el status tiene que tener subclase propia; si no, `AppError` genérico.
+ */
+export const failWith = (definition: ErrorDefinition, details: ErrorDetail[] = []): AppError => {
+  const Ctor = BY_STATUS.get(definition.statusCode) ?? AppError;
+  return new Ctor(definition, details);
+};
+
 export const isAppError = (error: unknown): error is AppError => error instanceof AppError;

@@ -47,6 +47,9 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | GET | `/api/v1/self-service/me/enps` | `self_service:read` | people + talent (`enps/pending`, lectura) |
 | POST | `/api/v1/self-service/me/enps/:campaignId` | `self_service:punch` | people + talent (`enps/campaigns/:id/responses`, escritura) |
 | GET | `/api/v1/self-service/me/custom-fields` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-custom-fields`, clave de lectura del canal people, sin secreto nuevo; solo `visibility = SELF`, Lote 8.1) |
+| GET | `/api/v1/self-service/me/tasks` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-tasks?employeeId=`, clave de LECTURA; Lote 8.5A) |
+| POST | `/api/v1/self-service/me/tasks/:taskId/complete` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-tasks/:taskId/complete`, clave de ESCRITURA; Lote 8.5A) |
+| GET | `/api/v1/self-service/me/team-tasks` | `team:read` | people (`/employees/me`) + people interno (`internal/team-tasks?managerEmployeeId=`, clave de LECTURA; Lote 8.5A) |
 
 Ruta de red interna (sin autenticación, como `/metrics`; **Traefik debe excluirla** porque cuelga del
 prefijo público): `GET /api/v1/self-service/docs/openapi.json`, el OpenAPI publicado (DEC-16 = A).
@@ -69,7 +72,7 @@ people** (único dueño del vínculo `userId↔empleado`) antes de consultar a l
    secreto `people_internal_write_key_self_service`); el GET (`current`), la de lectura de time. Las
    dos claves deben ser distintas (fail-fast).
 
-Las nueve claves (sin claves nuevas en el Lote 8.4A) (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
+Las nueve claves (sin claves nuevas en los Lotes 8.4A ni 8.5A) (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
 el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se escriben en logs.
 
 ## Saldo de vacaciones no autoritativo en v1.0 (MD-10, DEC-81)
@@ -215,6 +218,36 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
   final/content 30/min (común). Las descargas usan la misma tubería de stream que las entregas.
 - Nunca se registran título, mensaje, nombre tecleado, comentario ni código OTP
   (`tests/http/my-signatures.test.ts`).
+
+## Tareas de procesos del portal (Lote 8.5A, brief común § 4.2 y § 4.3)
+
+- Rutas en `tasks-portal.routes.ts` (controller `TasksPortalController`): «Mis tareas» (`GET /me/tasks`,
+  `POST /me/tasks/:taskId/complete`, ambas `self_service:read`, como las demás acciones del empleado
+  sobre lo que le llega) y «Mi equipo» (`GET /me/team-tasks`, `team:read`). Respuestas camelCase con el
+  envelope del repo; las lecturas con `Cache-Control: private, no-store`.
+- El `employeeId` (y el `managerEmployeeId` de «Mi equipo») sale SIEMPRE de `/employees/me` con el
+  token del usuario; nunca del cliente: cualquier parámetro de query o campo no declarado del cuerpo
+  (p. ej. `employeeId`, `slotId`) → 422 `SSVCOM0001` sin llamar a people. La visibilidad (§ 3.4: el
+  sujeto nunca ve un offboarding; supervisor solo de reportes directos; sin títulos ajenos en «Mi
+  equipo») es SOLO de people.
+- Canal: `PeopleInternalClient` (sin token, `x-service-name` + `x-internal-api-key` + `x-tenant-id`).
+  Lecturas con la clave de LECTURA (`timeReadKey`) y reintento transitorio; completar con la clave de
+  ESCRITURA de la jornada (`timeWriteKey`, secreto `people_internal_write_key_self_service`), cuerpo
+  `{ employeeId, note? }` y UN solo intento (no idempotente: el reintento devolvería 409 por la propia
+  primera llamada). 0 secretos nuevos. Lo fija `tests/unit/people-internal-client.test.ts`.
+- `note`: opcional, recortada (vacía o null = sin nota, no viaja), ≤ 500, bien formada y sin
+  caracteres de control salvo saltos de línea; mensaje de validación fijo.
+- Esquema ESTRICTO de las respuestas de people (enums, UUID, fechas `AAAA-MM-DD`, `progressPercent`
+  0–100, `taskId` devuelto = el pedido): una fila fuera de contrato → 503 `SSVSLF0002`. Campos de más
+  no se reenvían.
+- Errores (EXCEPCIÓN al formato `SSV…`, sección PRC del catálogo, como SIG): un rechazo 404/409/422 de
+  people con código de DOMINIO `PPL…` se propaga con su MISMO código y status (`PPLPRC0002` 404 tarea
+  inexistente o no asignada, `PPLPRC0008` 409 transición inválida; otros códigos de dominio, con un
+  mensaje genérico del BFF). Nunca se copia el `message` ni los `errors` de people. `PPLCOM0001` 422 →
+  `SSVCOM0001`. 401/403 (clave), 404 `PPLCOM0006` (ruta inexistente: despliegue desalineado), otros
+  `PPLCOM…`, 5xx, red, timeout o contrato roto → 503 `SSVSLF0002`.
+- Nunca se registran título, descripción, nota ni nombres (`tests/http/my-tasks.test.ts`); el log de
+  fallo lleva paso, status y el NOMBRE del campo roto o el código de people.
 
 ## Encuestas eNPS anónimas (GAP-048, Lote 4.6B, contrato `lote-4.6-paso0-contratos.md` B5/B8)
 

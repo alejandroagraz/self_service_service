@@ -16,8 +16,16 @@
  *   D-8-10, brief § 4.7). PRIMARIO de `GET /me/custom-fields`. El `employeeId` lo resuelve SIEMPRE el
  *   BFF vía people (`/employees/me` con el token del usuario), nunca llega del cliente.
  *
- * Cualquier fallo (contrato, 4xx, 5xx, red, timeout, cuerpo ilegible) se traduce a
- * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario. La clave NUNCA se escribe en logs ni errores.
+ * - `getSelfTasks` / `completeSelfTask` / `getTeamTasks`: «Mis tareas» y «Mi equipo» de los procesos
+ *   de onboarding/offboarding (Lote 8.5A, brief común § 4.2). El `employeeId` (o `managerEmployeeId`)
+ *   lo resuelve SIEMPRE el BFF vía people (`/employees/me` con el token del usuario). `completeSelfTask`
+ *   es la ÚNICA escritura del puerto y viaja con la clave de ESCRITURA de self-service hacia people
+ *   (la misma de la jornada consolidada, `TIME_INTERNAL_WRITE_KEY_FILE`), nunca con la de lectura.
+ *
+ * Las lecturas históricas (celebraciones, equipo, campos) traducen cualquier fallo a
+ * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario. Las tres de procesos, además, propagan los
+ * rechazos 404/409/422 de people con su MISMO código y status (brief § 4.3; ver el cliente). La clave
+ * NUNCA se escribe en logs ni errores.
  */
 export type CelebrationType = "BIRTHDAY" | "WORK_ANNIVERSARY";
 
@@ -88,6 +96,80 @@ export interface SelfCustomFieldDto {
   readonly displayValue: string;
 }
 
+// ───────────────────────────── Procesos (Lote 8.5A) ─────────────────────────────
+
+export const PROCESS_KINDS = ["ONBOARDING", "OFFBOARDING", "CUSTOM"] as const;
+export type ProcessKind = (typeof PROCESS_KINDS)[number];
+
+export const PROCESS_TASK_STATUSES = ["OPEN", "COMPLETED", "CANCELLED"] as const;
+export type ProcessTaskStatus = (typeof PROCESS_TASK_STATUSES)[number];
+
+export const PROCESS_INSTANCE_STATUSES = ["ACTIVE", "COMPLETED", "CANCELLED"] as const;
+export type ProcessInstanceStatus = (typeof PROCESS_INSTANCE_STATUSES)[number];
+
+export const PROCESS_SLOT_TYPES = ["SUBJECT", "MANAGER", "EMPLOYEE", "POOL"] as const;
+export type ProcessSlotType = (typeof PROCESS_SLOT_TYPES)[number];
+
+export const PROCESS_COMPLETION_RULES = ["ANY", "ALL"] as const;
+export type ProcessCompletionRule = (typeof PROCESS_COMPLETION_RULES)[number];
+
+/** Sujeto del proceso tal como lo ve un responsable (nombre, apellido y departamento, § 3.4). */
+export interface SelfTaskSubjectDto {
+  readonly employeeId: string;
+  readonly firstName: string;
+  readonly lastName: string;
+  /** `null` si la ficha no tiene departamento. */
+  readonly departmentName: string | null;
+}
+
+/** Tarea liberada donde el empleado resuelve al menos un hueco. */
+export interface SelfTaskDto {
+  readonly taskId: string;
+  readonly title: string;
+  readonly description: string | null;
+  /** `AAAA-MM-DD` (fecha civil de Caracas). */
+  readonly dueOn: string;
+  readonly status: ProcessTaskStatus;
+  /** Huecos por los que el empleado resuelve (1..4 tipos distintos). */
+  readonly slotTypes: readonly ProcessSlotType[];
+  readonly completionRule: ProcessCompletionRule;
+  readonly overdue: boolean;
+}
+
+/** Tareas del empleado agrupadas por instancia de proceso. */
+export interface SelfTaskInstanceDto {
+  readonly instanceId: string;
+  readonly kind: ProcessKind;
+  readonly subject: SelfTaskSubjectDto;
+  readonly tasks: readonly SelfTaskDto[];
+}
+
+/** Resultado de completar una tarea propia. */
+export interface CompletedSelfTaskDto {
+  readonly taskId: string;
+  readonly status: ProcessTaskStatus;
+  readonly instanceStatus: ProcessInstanceStatus;
+}
+
+/** Avance de un proceso de un reporte directo («Mi equipo», § 3.4): sin títulos de tareas ajenas. */
+export interface TeamTaskProcessDto {
+  readonly instanceId: string;
+  readonly kind: ProcessKind;
+  /** 0..100. */
+  readonly progressPercent: number;
+  readonly overdueTasks: number;
+  /** `AAAA-MM-DD`, o `null` si no queda ninguna tarea abierta con vencimiento. */
+  readonly nextDueOn: string | null;
+}
+
+/** Reporte directo `ACTIVE` con sus procesos visibles para el supervisor. */
+export interface TeamTaskMemberDto {
+  readonly employeeId: string;
+  readonly firstName: string;
+  readonly lastName: string;
+  readonly processes: readonly TeamTaskProcessDto[];
+}
+
 export interface IPeopleInternalClient {
   /** `windowDays` opcional: si se omite, `people` aplica su default (30 días). */
   getCelebrations(tenantId: string, windowDays?: number): Promise<readonly CelebrationDto[]>;
@@ -95,4 +177,18 @@ export interface IPeopleInternalClient {
   getTeamStatus(tenantId: string, managerEmployeeId: string, date: string): Promise<TeamStatusDto>;
   /** Campos `SELF` con valor de la ficha `employeeId`, en el orden (`position`) que fija people. */
   getSelfCustomFields(tenantId: string, employeeId: string): Promise<readonly SelfCustomFieldDto[]>;
+  /** Tareas liberadas donde `employeeId` resuelve, agrupadas por instancia (orden de people). */
+  getSelfTasks(tenantId: string, employeeId: string): Promise<readonly SelfTaskInstanceDto[]>;
+  /**
+   * Completa la tarea `taskId` en nombre de `employeeId` (people revalida que resuelve un hueco
+   * abierto). `note` ya recortada; `null` = sin nota. Clave de ESCRITURA, un solo intento.
+   */
+  completeSelfTask(
+    tenantId: string,
+    employeeId: string,
+    taskId: string,
+    note: string | null,
+  ): Promise<CompletedSelfTaskDto>;
+  /** Procesos de los reportes directos `ACTIVE` de `managerEmployeeId` (orden de people). */
+  getTeamTasks(tenantId: string, managerEmployeeId: string): Promise<readonly TeamTaskMemberDto[]>;
 }

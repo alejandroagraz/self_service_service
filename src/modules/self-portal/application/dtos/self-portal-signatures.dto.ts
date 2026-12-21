@@ -74,12 +74,15 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 /** Caracteres de control Unicode (`\p{Cc}`). */
 const CONTROL_CHARACTER = /\p{Cc}/u;
 /** Controles salvo `\n` y `\r` (un comentario puede tener varias líneas). */
-const CONTROL_EXCEPT_NEWLINES = /[^\P{Cc}\n\r]/u;
+export const CONTROL_EXCEPT_NEWLINES = /[^\P{Cc}\n\r]/u;
 
 export const isWellFormedText = (value: string): boolean => !LONE_SURROGATE.test(value);
 
 /** Texto bien formado (C2-3) y sin los caracteres de control indicados. Mensaje fijo. */
-const IsCleanText = (forbidden: RegExp, validationOptions: ValidationOptions): PropertyDecorator =>
+export const IsCleanText = (
+  forbidden: RegExp,
+  validationOptions: ValidationOptions,
+): PropertyDecorator =>
   ValidateBy(
     {
       name: "isCleanText",

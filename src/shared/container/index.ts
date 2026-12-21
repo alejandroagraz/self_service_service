@@ -87,7 +87,9 @@ export const registerIdentityClient = (
  * de `self-service`; esa misma clave ya llega al proceso fusionado por `active-shift` (canal `time`),
  * así que se REUTILIZA `secrets.timeReadKey` para estas rutas del prefijo people. No se crea secreto
  * nuevo. (Deuda: `env.ts`/infra podrían converger las tres claves de lectura en una sola clave
- * `people` para reflejar la fusión; fuera de alcance aquí.)
+ * `people` para reflejar la fusión; fuera de alcance aquí.) Desde el Lote 8.5A lleva también la clave de
+ * ESCRITURA de la jornada (`secrets.timeWriteKey`), SOLO para completar tareas de procesos
+ * (`internal/self-tasks/:taskId/complete`); 0 secretos nuevos.
  */
 export const registerOutboundClients = (secrets: HttpSecrets): void => {
   container.registerInstance(
@@ -96,7 +98,12 @@ export const registerOutboundClients = (secrets: HttpSecrets): void => {
   );
   container.registerInstance(
     TOKENS.PeopleInternalClient,
-    new PeopleInternalClient(env.PEOPLE_INTERNAL_URL, secrets.timeReadKey, env.UPSTREAM_TIMEOUT_MS),
+    new PeopleInternalClient(
+      env.PEOPLE_INTERNAL_URL,
+      secrets.timeReadKey,
+      secrets.timeWriteKey,
+      env.UPSTREAM_TIMEOUT_MS,
+    ),
   );
   container.registerInstance(
     TOKENS.PayrollClient,
