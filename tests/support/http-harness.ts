@@ -1101,7 +1101,10 @@ export const buildHarness = async (): Promise<Harness> => {
     TOKENS.IdentityClient,
     new IdentityClient(baseUrl, key, UPSTREAM_TIMEOUT_MS),
   );
-  container.registerInstance(TOKENS.PeopleClient, new PeopleClient(baseUrl, UPSTREAM_TIMEOUT_MS));
+  container.registerInstance(
+    TOKENS.PeopleClient,
+    new PeopleClient(baseUrl, key, UPSTREAM_TIMEOUT_MS),
+  );
   container.registerInstance(
     TOKENS.PeopleInternalClient,
     new PeopleInternalClient(baseUrl, key, TEST_TIME_WRITE_KEY, UPSTREAM_TIMEOUT_MS),

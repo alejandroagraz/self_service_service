@@ -94,7 +94,8 @@ export const registerIdentityClient = (
 export const registerOutboundClients = (secrets: HttpSecrets): void => {
   container.registerInstance(
     TOKENS.PeopleClient,
-    new PeopleClient(env.PEOPLE_INTERNAL_URL, env.UPSTREAM_TIMEOUT_MS),
+    // MD-11 (D-MD11-3): la clave de LECTURA de people solo elige el cubo del limitador de people.
+    new PeopleClient(env.PEOPLE_INTERNAL_URL, secrets.timeReadKey, env.UPSTREAM_TIMEOUT_MS),
   );
   container.registerInstance(
     TOKENS.PeopleInternalClient,

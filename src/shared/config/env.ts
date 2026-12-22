@@ -215,6 +215,11 @@ export const env = cleanEnv(withEmptyAsUnset(process.env), {
   // ===== Rate limiting global (rulebook §10.1) =====
   GLOBAL_RATE_LIMIT_MAX: rateLimitMax({ default: 300 }),
   GLOBAL_RATE_LIMIT_WINDOW_MS: rateLimitWindowMs({ default: 60_000 }),
+  // Mini-lote MD-11 (DEC-89, D-MD11-4): techo POR USUARIO (`tenant:usuario`) de todo el portal, tras
+  // autenticar. people y payroll cuentan al BFF en un cubo por servicio compartido por todo el portal:
+  // este techo impide que una sola cuenta lo agote para los demás.
+  PORTAL_USER_RATE_LIMIT_MAX: rateLimitMax({ default: 120 }),
+  PORTAL_USER_RATE_LIMIT_WINDOW_MS: rateLimitWindowMs({ default: 60_000 }),
 
   // ===== Outbox poller (ROLE=worker) =====
   OUTBOX_POLL_INTERVAL_MS: strictIntAtLeast(

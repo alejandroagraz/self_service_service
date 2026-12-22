@@ -32,10 +32,10 @@
  * C7), `x-tenant-id` (tenant del principal) y, donde la ruta lo exige, `x-employee-id` (empleado
  * resuelto en servidor, nunca del cliente). NO reenvía el token del usuario.
  *
- * - Las lecturas reintentan ante fallo transitorio (429/5xx/red) ANTES de recibir el cuerpo.
+ * - Las lecturas reintentan ante fallo transitorio (502/503/504/red; MD-11) ANTES de recibir el cuerpo.
  * - La descarga de contenido (A7, MD-4, guardian C-1…C-5) usa un `AbortController` POR INTENTO y su
  *   propio plazo de cabeceras (`contentLimits.headersTimeoutMs`); un timeout de cabeceras NO se
- *   reintenta (solo 429/5xx o error de conexión sin respuesta). El controlador del intento ganador sigue
+ *   reintenta (solo 502/503/504 o error de conexión sin respuesta). El controlador del intento ganador sigue
  *   vivo durante el cuerpo, vigilado por `IdleTimeoutStream` (inactividad de documents sin contar la
  *   contrapresión del navegador, y techo total que sí la cuenta); el cierre de la vigilancia, por
  *   plazo, error, corte del navegador o final normal, aborta ese controlador (socket hacia documents
