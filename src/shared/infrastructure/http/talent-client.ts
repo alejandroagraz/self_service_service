@@ -11,7 +11,7 @@
  * ni el log `request` de talent ni los mensajes de `UpstreamError` (que citan la URL) lo contienen. NO
  * reenvía el token del usuario.
  *
- * - `pending` reintenta ante fallo transitorio (429/5xx/red) con `withTransientRetry`.
+ * - `pending` reintenta ante fallo transitorio (502/503/504/red; MD-11) con `withTransientRetry`.
  * - `responses` hace UN SOLO `fetch`, sin `withTransientRetry` (C-73): la escritura no es idempotente
  *   para el usuario (un reintento tras un fallo ambiguo devolvería un 409 por su propia primera
  *   respuesta). Timeout o red → 503 sin reintento.

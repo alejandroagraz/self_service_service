@@ -4,6 +4,12 @@
  * `GET {PEOPLE_INTERNAL_URL}/api/v1/people/employees/me`
  *   authorization: Bearer <token del usuario>   (PASS-THROUGH; people resuelve su propia ficha)
  *   x-service-name: self-service
+ *   x-internal-api-key: <clave per-caller de LECTURA de self-service ante people>
+ *
+ * Mini-lote MD-11 (DEC-89, D-MD11-3): la clave NO autoriza nada en `/employees/me` (la ruta sigue
+ * exigiendo el token del usuario); solo hace que el limitador global de people cuente la petición en
+ * el cubo del servicio (`svc:self-service`) y no en el de la IP del contenedor del BFF, compartido por
+ * todo el portal. Es la MISMA clave de lectura que ya presenta `PeopleInternalClient` (0 secretos).
  *
  * Desenvuelve el envelope `ResponseDto` (`{ data }`). `serviceYears` (GAP-033 §6) es opcional en el
  * parseo: si falta o no es un entero >= 0, el perfil sigue y el campo queda `null`. Mapeo de error (como identity-client, §10.4):
@@ -11,7 +17,7 @@
  *   5xx/red/timeout → SELF_UPSTREAM_UNAVAILABLE.
  *
  * El token NO se escribe en logs, errores ni métricas. Resiliencia: timeout + reintento transitorio
- * (429/5xx/red) de `internal-http.ts`.
+ * (502/503/504/red; MD-11) de `internal-http.ts`.
  */
 import { childLogger } from "../../logger/logger";
 import { fail } from "../../errors/app-error";
@@ -75,6 +81,7 @@ export class PeopleClient implements IPeopleClient {
 
   constructor(
     baseUrl: string,
+    private readonly serviceApiKey: string,
     private readonly timeoutMs: number,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
@@ -90,6 +97,7 @@ export class PeopleClient implements IPeopleClient {
           headers: {
             authorization: `Bearer ${userBearerToken}`,
             "x-service-name": SERVICE_SLUG,
+            "x-internal-api-key": this.serviceApiKey,
           },
           timeoutMs: this.timeoutMs,
         });
@@ -102,7 +110,7 @@ export class PeopleClient implements IPeopleClient {
           }
           return profile;
         }
-        // 429/5xx → transitorio (reintenta). 4xx de contrato → no reintenta.
+        // 502/503/504 → transitorio (reintenta). 429, 500 y 4xx de contrato → no reintenta (MD-11).
         throw new UpstreamError(
           `people respondió ${String(response.status)} en /employees/me.`,
           isRetryableStatus(response.status),

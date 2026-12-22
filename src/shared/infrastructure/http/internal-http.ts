@@ -1,8 +1,11 @@
 /**
  * Núcleo de resiliencia de las llamadas SALIENTES entre servicios (copiado de la forma de
  * `payroll_service/.../documents-client.ts`): timeout acotado por `AbortController`, backoff
- * exponencial con jitter completo y reintento SOLO ante fallo transitorio (429, 5xx, red/timeout).
- * Un 4xx de contrato NO se reintenta.
+ * exponencial con jitter completo y reintento SOLO ante fallo transitorio (502/503/504, red/timeout).
+ * Un 4xx de contrato NO se reintenta. Mini-lote MD-11 (DEC-89, D-MD11-5): un 429 tampoco: el hermano
+ * pide expresamente bajar el ritmo y reintentarlo triplicaba la carga justo cuando se agotaba el cupo;
+ * un 500 es un fallo del hermano, no una indisponibilidad pasajera. Ambos salen como 503
+ * `SELF_UPSTREAM_UNAVAILABLE` (los clientes traducen cualquier `UpstreamError` no mapeado).
  *
  * Las claves (`x-internal-api-key`, token Bearer) NUNCA se escriben en logs ni errores: este módulo
  * no vuelca cabeceras, y los mensajes de error no citan su valor.
@@ -14,8 +17,9 @@ export const MAX_TRANSIENT_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 200;
 const MAX_BACKOFF_MS = 2_000;
 
-/** `true` si el status pide reintento (transitorio): 429 o 5xx. */
-export const isRetryableStatus = (status: number): boolean => status === 429 || status >= 500;
+/** `true` si el status pide reintento (transitorio): solo 502, 503 y 504 (nunca 429 ni 500). */
+export const isRetryableStatus = (status: number): boolean =>
+  status === 502 || status === 503 || status === 504;
 
 /** Error de una llamada saliente, clasificado como transitorio (retryable) o de contrato. */
 export class UpstreamError extends Error {

@@ -221,7 +221,7 @@ test("422: month mal formado sigue respondiendo como antes", async () => {
 });
 
 test("503: absences caído (5xx, tras los reintentos) o rechaza la clave (4xx) → SSVSLF0002", async () => {
-  for (const status of [500, 503, 403]) {
+  for (const status of [500, 503, 403, 429]) {
     h.upstream.absencesCalls.length = 0;
     h.upstream.absenceRequests = {
       status,
@@ -231,8 +231,8 @@ test("503: absences caído (5xx, tras los reintentos) o rechaza la clave (4xx) �
     assert.equal(res.statusCode, 503, `absences ${String(status)}`);
     assert.equal(res.json().code, "SSVSLF0002");
     assert.equal(res.json().data, null);
-    // 5xx = transitorio (3 intentos); 4xx = contrato (sin reintento).
-    assert.equal(h.upstream.absencesCalls.length, status >= 500 ? 3 : 1);
+    // 502/503/504 = transitorio (3 intentos); 500, 429 y 4xx de contrato = sin reintento (MD-11).
+    assert.equal(h.upstream.absencesCalls.length, status === 503 ? 3 : 1);
   }
 });
 

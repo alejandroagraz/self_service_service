@@ -168,10 +168,19 @@ test("pending: 401 de clave → 503 sin reintento", async () => {
   assert.equal(received.length, 1);
 });
 
-test("pending: 5xx → reintento acotado (3 intentos) y 503", async () => {
-  script = () => talentError(500, "TALCOM0004");
+test("pending: 503 → reintento acotado (3 intentos) y 503", async () => {
+  script = () => talentError(503, "TALCOM0004");
   await rejectsWith(client().listPending(caller), "SSVSLF0002");
   assert.equal(received.length, 3);
+});
+
+test("pending: 500 o 429 → sin reintento (MD-11, D-MD11-5) y 503", async () => {
+  for (const status of [500, 429]) {
+    received.length = 0;
+    script = () => talentError(status, "TALCOM0004");
+    await rejectsWith(client().listPending(caller), "SSVSLF0002");
+    assert.equal(received.length, 1, String(status));
+  }
 });
 
 test("pending: contrato roto (fecha ilegible) → 503 sin reintento", async () => {

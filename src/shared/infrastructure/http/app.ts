@@ -45,6 +45,7 @@ import { frameworkErrorHandler, registerErrorHandler } from "./error-handler";
 import { type DocumentStreamMetrics, HttpMetrics, METRICS_ROUTE } from "./metrics";
 import { rateLimitErrorResponse } from "./middlewares/rate-limit/ip-rate-limit";
 import { ipRateLimitKey } from "./middlewares/rate-limit/rate-limit-keys";
+import { registerPortalUserRateLimit } from "./middlewares/rate-limit/portal-user-rate-limit";
 import { isSensitiveRequest } from "./sensitive-routes";
 
 export const API_PREFIX = "/api/v1/self-service";
@@ -169,6 +170,13 @@ export const createHttpApp = async (deps: HttpAppDeps): Promise<FastifyInstance>
     keyGenerator: ipRateLimitKey,
     skipOnError: true,
     errorResponseBuilder: rateLimitErrorResponse,
+  });
+
+  // Mini-lote MD-11 (D-MD11-4): límite por usuario al final de la cadena de preHandlers de cada ruta
+  // (tras `authenticate`). Después del plugin (usa su store) y antes de cualquier ruta.
+  registerPortalUserRateLimit(app, {
+    max: env.PORTAL_USER_RATE_LIMIT_MAX,
+    timeWindowMs: env.PORTAL_USER_RATE_LIMIT_WINDOW_MS,
   });
 
   registerAuthentication(app);

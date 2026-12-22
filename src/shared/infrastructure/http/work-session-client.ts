@@ -16,7 +16,7 @@
  * `overtime-client.ts`, Lote 4.4B2).
  *
  * Resiliencia (como el resto de clientes, `internal-http.ts`): timeout por `AbortController` y
- * reintento interno SOLO ante fallo transitorio (429/5xx/red). Reintentar los POST es seguro: la
+ * reintento interno SOLO ante fallo transitorio (502/503/504/red; MD-11). Reintentar los POST es seguro: la
  * marcación es idempotente por `clockPunchId` y repetir la misma respuesta al aviso devuelve 200 con
  * el mismo estado (contrato §3).
  *
