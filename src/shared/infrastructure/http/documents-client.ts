@@ -263,6 +263,31 @@ const parseContentLength = (raw: string | null): number | null => {
   return Number.isSafeInteger(value) ? value : null;
 };
 
+/** Campos de `errors[]` con los que documents atribuye un 429 de `/internal/evidence` al empleado (BJ-326). */
+const EMPLOYEE_EVIDENCE_LIMIT_FIELDS: ReadonlySet<string> = new Set(["evidence", "upload"]);
+
+/**
+ * BJ-326: `true` solo si el 429 de `/internal/evidence` es la cuota de evidencias del empleado o su subida en
+ * vuelo: `code === "DOCCOM0007"` y algún `errors[].field` ∈ {`evidence`, `upload`}. Defensivo: cualquier otra
+ * forma (null, no objeto, sin `errors`, `errors` no array, entradas no objeto) → `false`.
+ */
+export const isEmployeeEvidenceLimit = (body: unknown): boolean => {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return false;
+  }
+  const { code, errors } = body as { readonly code?: unknown; readonly errors?: unknown };
+  if (code !== "DOCCOM0007" || !Array.isArray(errors)) {
+    return false;
+  }
+  return errors.some((entry: unknown) => {
+    if (entry === null || typeof entry !== "object") {
+      return false;
+    }
+    const field = (entry as { readonly field?: unknown }).field;
+    return typeof field === "string" && EMPLOYEE_EVIDENCE_LIMIT_FIELDS.has(field);
+  });
+};
+
 const parseRetryAfterSeconds = (raw: string | null): number => {
   const seconds = parseContentLength(raw);
   return seconds !== null && seconds > 0 ? seconds : DEFAULT_RETRY_AFTER_SECONDS;
@@ -1279,10 +1304,24 @@ export class DocumentsClient implements IDocumentsClient {
       return fail(key, sanitizeDetails(body?.errors));
     }
     if (response.status === 429) {
-      // Cuota de evidencias por empleado (C8, `DOCCOM0007`).
-      return rateLimitExceededError(
-        parseRetryAfterSeconds(response.headers.get("retry-after")) * 1000,
+      // BJ-326 (DEC-92, D-BJOP-3): documents usa `DOCCOM0007` para TODO 429 (limitador global, limitador
+      // interno `internal:<ip>` compartido por todo el portal, cuota y subida en vuelo). Solo la cuota de
+      // evidencias por empleado (C8, `errors[].field = "evidence"`) y la subida en vuelo del mismo empleado
+      // (`field = "upload"`) son del usuario: 429 `SSVCOM0007`. Cualquier otro 429 (cuerpo vacío, no JSON,
+      // sin `errors` o con otro `field`) es saturación del servicio: 503 `SSVSLF0002`. Nunca se reintenta
+      // (un solo intento, C7).
+      if (isEmployeeEvidenceLimit(body)) {
+        return rateLimitExceededError(
+          parseRetryAfterSeconds(response.headers.get("retry-after")) * 1000,
+        );
+      }
+      log.warn(
+        "documents limitó la subida de evidencia por saturación (no por cuota del empleado).",
+        {
+          status: 429,
+        },
       );
+      return fail("SELF_UPSTREAM_UNAVAILABLE");
     }
     log.error("documents rechazó la evidencia con un status no previsto.", {
       status: response.status,

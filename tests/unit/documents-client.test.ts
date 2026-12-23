@@ -16,7 +16,10 @@ import { Readable } from "node:stream";
 
 import { EVIDENCE_TECHNICAL_MAX_BYTES } from "../../src/modules/self-portal/application/ports/documents-client.port";
 import { isAppError } from "../../src/shared/errors/app-error";
-import { DocumentsClient } from "../../src/shared/infrastructure/http/documents-client";
+import {
+  DocumentsClient,
+  isEmployeeEvidenceLimit,
+} from "../../src/shared/infrastructure/http/documents-client";
 
 let server: Server;
 let baseUrl = "";
@@ -192,3 +195,32 @@ for (const variant of ["early413", "early413close"] as const) {
     assert.equal(calls, 1);
   });
 }
+
+test("BJ-326: isEmployeeEvidenceLimit solo acepta DOCCOM0007 con errors[].field evidence/upload", () => {
+  const accepted: unknown[] = [
+    { code: "DOCCOM0007", errors: [{ field: "evidence", issue: "cuota" }] },
+    { code: "DOCCOM0007", errors: [{ field: "x" }, { field: "upload" }] },
+  ];
+  const rejected: unknown[] = [
+    null, // cuerpo vacío o no JSON (`safeJson` → null)
+    undefined,
+    "Too Many Requests",
+    42,
+    [],
+    {},
+    { code: "DOCCOM0007" },
+    { code: "DOCCOM0007", errors: [] },
+    { code: "DOCCOM0007", errors: { field: "evidence" } },
+    { code: "DOCCOM0007", errors: [null, "evidence", 7] },
+    { code: "DOCCOM0007", errors: [{ field: 1 }] },
+    { code: "DOCCOM0007", errors: [{ field: "x-file-name" }] },
+    { code: "DOCCOM0008", errors: [{ field: "evidence" }] },
+    { errors: [{ field: "evidence" }] },
+  ];
+  for (const body of accepted) {
+    assert.equal(isEmployeeEvidenceLimit(body), true, JSON.stringify(body));
+  }
+  for (const body of rejected) {
+    assert.equal(isEmployeeEvidenceLimit(body), false, JSON.stringify(body) ?? String(body));
+  }
+});
