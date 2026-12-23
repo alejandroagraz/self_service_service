@@ -13,7 +13,7 @@
  *     el Lote 8.4A, `signatures…`; más `evidence-access` de people) y de talent
  *     (`/talent/internal/enps/pending` y `enps/campaigns/:id/responses`, Lote 4.6B) y de people interno
  *     (`/people/internal/self-custom-fields`, Lote 8.1; `self-tasks`, `self-tasks/:id/complete` y
- *     `team-tasks`, Lote 8.5A). Los clientes REALES (`IdentityClient`, `PeopleClient`,
+ *     `team-tasks`, Lote 8.5A; `self-tasks/:id/custom-field`, Lote 8.5B). Los clientes REALES (`IdentityClient`, `PeopleClient`,
  *     `TimeClient`, `WorkSessionClient`, `OvertimeClient`, `PayrollClient`, `AbsencesClient`, `DocumentsClient`) le
  *     hablan por red, así que también se prueban su parseo y su mapeo de errores, sin depender de los
  *     servicios reales (que otros agentes están ampliando).
@@ -379,13 +379,16 @@ export interface UpstreamState {
   selfCustomFieldsCalls: PeopleInternalCall[];
   /**
    * Respuestas de las rutas internas de procesos de people (Lote 8.5A): `self-tasks`,
-   * `self-tasks/:taskId/complete` (función: según el id y el cuerpo) y `team-tasks`.
+   * `self-tasks/:taskId/complete` (función: según el id y el cuerpo) y `team-tasks`; Lote 8.5B:
+   * `PUT self-tasks/:taskId/custom-field` (`fillField`, igual que `complete`).
    */
   processTasks: {
     selfTasks: UpstreamResponse;
     complete:
       UpstreamResponse | ((taskId: string, body: Record<string, unknown>) => UpstreamResponse);
     teamTasks: UpstreamResponse;
+    fillField:
+      UpstreamResponse | ((taskId: string, body: Record<string, unknown>) => UpstreamResponse);
   };
   /** Peticiones recibidas en esas rutas (cabeceras de confianza, query y cuerpo). */
   processTaskCalls: WorkSessionCall[];
@@ -518,6 +521,7 @@ const SIGNATURE_PATH =
 const SELF_TASKS_PATH = "/api/v1/people/internal/self-tasks";
 const TEAM_TASKS_PATH = "/api/v1/people/internal/team-tasks";
 const SELF_TASK_COMPLETE_PATH = /^\/api\/v1\/people\/internal\/self-tasks\/([^/]+)\/complete$/;
+const SELF_TASK_FIELD_PATH = /^\/api\/v1\/people\/internal\/self-tasks\/([^/]+)\/custom-field$/;
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -907,6 +911,16 @@ const handle = (
     send(res, response.status, response.body);
     return;
   }
+  const fieldMatch = SELF_TASK_FIELD_PATH.exec(url.pathname);
+  if (fieldMatch !== null && req.method === "PUT") {
+    const body = parseBody(rawBody);
+    state.processTaskCalls.push(trustedCallOf(req, url, body));
+    const scripted = state.processTasks.fillField;
+    const response =
+      typeof scripted === "function" ? scripted(fieldMatch[1] ?? "", body ?? {}) : scripted;
+    send(res, response.status, response.body);
+    return;
+  }
   if (url.pathname === "/api/v1/absences/internal/leave-balance") {
     send(res, 200, {
       success: true,
@@ -1074,7 +1088,12 @@ export const buildHarness = async (): Promise<Harness> => {
     talentCalls: [],
     selfCustomFields: { status: 200, body: { success: true, data: { items: [] } } },
     selfCustomFieldsCalls: [],
-    processTasks: { selfTasks: UNAVAILABLE, complete: UNAVAILABLE, teamTasks: UNAVAILABLE },
+    processTasks: {
+      selfTasks: UNAVAILABLE,
+      complete: UNAVAILABLE,
+      teamTasks: UNAVAILABLE,
+      fillField: UNAVAILABLE,
+    },
     processTaskCalls: [],
   };
   const server: Server = createServer((req, res) => {

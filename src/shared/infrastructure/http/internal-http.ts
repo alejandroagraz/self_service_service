@@ -46,7 +46,8 @@ const backoffMs = (attempt: number): number => {
 
 export interface OutboundRequest {
   readonly url: string;
-  readonly method: "GET" | "POST";
+  /** `PUT`: solo `fillSelfTaskCustomField` (Lote 8.5B), con un único intento. */
+  readonly method: "GET" | "POST" | "PUT";
   readonly headers: Readonly<Record<string, string>>;
   readonly body?: string;
   readonly timeoutMs: number;

@@ -19,11 +19,12 @@
  * - `getSelfTasks` / `completeSelfTask` / `getTeamTasks`: «Mis tareas» y «Mi equipo» de los procesos
  *   de onboarding/offboarding (Lote 8.5A, brief común § 4.2). El `employeeId` (o `managerEmployeeId`)
  *   lo resuelve SIEMPRE el BFF vía people (`/employees/me` con el token del usuario). `completeSelfTask`
- *   es la ÚNICA escritura del puerto y viaja con la clave de ESCRITURA de self-service hacia people
- *   (la misma de la jornada consolidada, `TIME_INTERNAL_WRITE_KEY_FILE`), nunca con la de lectura.
+ *   y `fillSelfTaskCustomField` (Lote 8.5B, tareas `FILL_FIELD`) son las ÚNICAS escrituras del
+ *   puerto y viajan con la clave de ESCRITURA de self-service hacia people (la misma de la jornada
+ *   consolidada, `TIME_INTERNAL_WRITE_KEY_FILE`), nunca con la de lectura.
  *
  * Las lecturas históricas (celebraciones, equipo, campos) traducen cualquier fallo a
- * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario. Las tres de procesos, además, propagan los
+ * `SELF_UPSTREAM_UNAVAILABLE`: no es culpa del usuario. Las de procesos, además, propagan los
  * rechazos 404/409/422 de people con su MISMO código y status (brief § 4.3; ver el cliente). La clave
  * NUNCA se escribe en logs ni errores.
  */
@@ -113,6 +114,37 @@ export type ProcessSlotType = (typeof PROCESS_SLOT_TYPES)[number];
 export const PROCESS_COMPLETION_RULES = ["ANY", "ALL"] as const;
 export type ProcessCompletionRule = (typeof PROCESS_COMPLETION_RULES)[number];
 
+/**
+ * Tipo de tarea (Lote 8.5B, brief común § 1). `MANUAL` se completa desde el portal; `SIGNATURE` y
+ * `DELIVERY` se completan solas al firmarse/acusarse el documento vinculado; `FILL_FIELD` se
+ * completa al rellenar el campo personalizado de la propia ficha (`PUT /me/tasks/:taskId/custom-field`).
+ */
+export const PROCESS_TASK_KINDS = ["MANUAL", "SIGNATURE", "DELIVERY", "FILL_FIELD"] as const;
+export type ProcessTaskKind = (typeof PROCESS_TASK_KINDS)[number];
+
+/** Opción ACTIVA de un campo `SELECT`/`MULTI_SELECT` (su `value` es el que se envía al rellenar). */
+export interface SelfTaskCustomFieldOptionDto {
+  readonly value: string;
+  readonly label: string;
+}
+
+/**
+ * Campo personalizado que pide una tarea `FILL_FIELD` (Lote 8.5B, brief común § 4.2). people solo
+ * lo expone si la definición es `visibility = SELF` y no sensible: es la ficha del propio empleado.
+ */
+export interface SelfTaskCustomFieldDto {
+  readonly definitionId: string;
+  readonly key: string;
+  readonly label: string;
+  readonly type: CustomFieldType;
+  readonly required: boolean;
+  /** Opciones de `SELECT`/`MULTI_SELECT` (≥ 1); vacía para el resto de tipos. */
+  readonly options: readonly SelfTaskCustomFieldOptionDto[];
+}
+
+/** Valor que el empleado escribe en una tarea `FILL_FIELD` (nunca `null`: el portal no borra). */
+export type SelfTaskCustomFieldValue = string | number | boolean | readonly string[];
+
 /** Sujeto del proceso tal como lo ve un responsable (nombre, apellido y departamento, § 3.4). */
 export interface SelfTaskSubjectDto {
   readonly employeeId: string;
@@ -134,6 +166,15 @@ export interface SelfTaskDto {
   readonly slotTypes: readonly ProcessSlotType[];
   readonly completionRule: ProcessCompletionRule;
   readonly overdue: boolean;
+  /** Lote 8.5B. */
+  readonly taskKind: ProcessTaskKind;
+  /** Solo `FILL_FIELD` (obligatorio en ese tipo); `null` en los demás. */
+  readonly customField: SelfTaskCustomFieldDto | null;
+  /**
+   * Solo `SIGNATURE`/`DELIVERY` (obligatorio en esos tipos): `true` si RRHH ya vinculó la solicitud
+   * de firma o la distribución; `null` en `MANUAL`/`FILL_FIELD`.
+   */
+  readonly linked: boolean | null;
 }
 
 /** Tareas del empleado agrupadas por instancia de proceso. */
@@ -188,6 +229,17 @@ export interface IPeopleInternalClient {
     employeeId: string,
     taskId: string,
     note: string | null,
+  ): Promise<CompletedSelfTaskDto>;
+  /**
+   * Rellena el campo de la tarea `FILL_FIELD` `taskId` en la ficha de `employeeId` (el sujeto) y la
+   * completa en la misma transacción de people (Lote 8.5B, § 3.5). Clave de ESCRITURA, un solo
+   * intento. `value` nunca se escribe en logs ni errores.
+   */
+  fillSelfTaskCustomField(
+    tenantId: string,
+    employeeId: string,
+    taskId: string,
+    value: SelfTaskCustomFieldValue,
   ): Promise<CompletedSelfTaskDto>;
   /** Procesos de los reportes directos `ACTIVE` de `managerEmployeeId` (orden de people). */
   getTeamTasks(tenantId: string, managerEmployeeId: string): Promise<readonly TeamTaskMemberDto[]>;

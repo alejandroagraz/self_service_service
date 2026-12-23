@@ -25,6 +25,8 @@
  * `POST {PEOPLE_INTERNAL_URL}/api/v1/people/internal/self-tasks/:taskId/complete` (clave de ESCRITURA,
  *   cuerpo `{ employeeId, note? }`, UN solo intento: completar no es idempotente y reintentar tras un
  *   fallo ambiguo devolvería un 409 por la propia primera llamada)
+ * `PUT  {PEOPLE_INTERNAL_URL}/api/v1/people/internal/self-tasks/:taskId/custom-field` (Lote 8.5B,
+ *   clave de ESCRITURA, cuerpo `{ employeeId, value }`, UN solo intento; el valor nunca se registra)
  * `GET  {PEOPLE_INTERNAL_URL}/api/v1/people/internal/team-tasks?managerEmployeeId=<id>` (LECTURA)
  *   Esquema ESTRICTO (una fila fuera de contrato → 503). Un rechazo 404/409/422 de people con código de
  *   dominio `PPL…` se propaga con su MISMO código y status (mensaje del BFF, nunca el de people); el 422
@@ -38,6 +40,7 @@ import {
   PROCESS_INSTANCE_STATUSES,
   PROCESS_KINDS,
   PROCESS_SLOT_TYPES,
+  PROCESS_TASK_KINDS,
   PROCESS_TASK_STATUSES,
   type AbsentTeamMemberDto,
   type CelebrationDto,
@@ -50,8 +53,12 @@ import {
   type ProcessInstanceStatus,
   type ProcessKind,
   type ProcessSlotType,
+  type ProcessTaskKind,
   type ProcessTaskStatus,
   type SelfCustomFieldDto,
+  type SelfTaskCustomFieldDto,
+  type SelfTaskCustomFieldOptionDto,
+  type SelfTaskCustomFieldValue,
   type SelfTaskDto,
   type SelfTaskInstanceDto,
   type TeamMemberDto,
@@ -266,6 +273,14 @@ const TASK_STATUS_VALUES: ReadonlySet<string> = new Set(PROCESS_TASK_STATUSES);
 const INSTANCE_STATUS_VALUES: ReadonlySet<string> = new Set(PROCESS_INSTANCE_STATUSES);
 const SLOT_TYPE_VALUES: ReadonlySet<string> = new Set(PROCESS_SLOT_TYPES);
 const COMPLETION_RULE_VALUES: ReadonlySet<string> = new Set(PROCESS_COMPLETION_RULES);
+const TASK_KIND_VALUES: ReadonlySet<string> = new Set(PROCESS_TASK_KINDS);
+const CUSTOM_FIELD_TYPE_VALUES: ReadonlySet<string> = new Set(CUSTOM_FIELD_TYPES);
+const OPTION_TYPES: ReadonlySet<CustomFieldType> = new Set<CustomFieldType>([
+  "SELECT",
+  "MULTI_SELECT",
+]);
+/** Tope de opciones de una definición en people (`MAX_OPTIONS`, `custom-field.ts`). */
+const MAX_CUSTOM_FIELD_OPTIONS = 100;
 
 /** Ausente o `null` → `null`; si no, texto (campos opcionales que people puede omitir). */
 const optionalStringOf = (value: unknown, field: string): string | null =>
@@ -279,8 +294,71 @@ const percentOf = (value: unknown, field: string): number =>
     ? value
     : broken(field);
 
+/** Ausente o `null` (campo que solo existe en otro tipo de tarea). */
+const isAbsent = (value: unknown): boolean => value === undefined || value === null;
+
+const parseCustomFieldOption = (raw: unknown): SelfTaskCustomFieldOptionDto => {
+  const o = objectOf(raw, "customField.options[]");
+  const value = stringOf(o.value, "customField.options[].value");
+  if (value.length === 0) {
+    broken("customField.options[].value");
+  }
+  return { value, label: stringOf(o.label, "customField.options[].label") };
+};
+
+/**
+ * Campo de una tarea `FILL_FIELD` (Lote 8.5B, § 4.2). ESTRICTO: proyecta solo los seis campos del
+ * contrato; `SELECT`/`MULTI_SELECT` exigen al menos una opción y el resto de tipos ninguna (people
+ * guarda `options = NULL` en esos tipos: `null` se normaliza a `[]`). La clave y la etiqueta NUNCA
+ * salen en el mensaje del contrato roto: solo el nombre del campo.
+ */
+const parseSelfTaskCustomField = (raw: unknown): SelfTaskCustomFieldDto => {
+  const c = objectOf(raw, "customField");
+  const type = oneOf(c.type, CUSTOM_FIELD_TYPE_VALUES, "customField.type") as CustomFieldType;
+  const options = c.options === null ? [] : arrayOf(c.options, "customField.options");
+  if (options.length > MAX_CUSTOM_FIELD_OPTIONS) {
+    broken("customField.options");
+  }
+  if (OPTION_TYPES.has(type) !== options.length > 0) {
+    broken("customField.options");
+  }
+  const key = stringOf(c.key, "customField.key");
+  if (key.length === 0) {
+    broken("customField.key");
+  }
+  return {
+    definitionId: uuidOf(c.definitionId, "customField.definitionId"),
+    key,
+    label: stringOf(c.label, "customField.label"),
+    type,
+    required: booleanOf(c.required, "customField.required"),
+    options: options.map(parseCustomFieldOption),
+  };
+};
+
 const parseSelfTask = (raw: unknown): SelfTaskDto => {
   const t = objectOf(raw, "tasks[]");
+  // Compatibilidad de despliegue (guardian B-5): un people anterior a 8.5B no envía `taskKind` y todas
+  // sus tareas son manuales. AUSENTE (`undefined`) → `MANUAL`; presente fuera del enum (incluido
+  // `null`) → contrato roto.
+  const taskKind =
+    t.taskKind === undefined
+      ? "MANUAL"
+      : (oneOf(t.taskKind, TASK_KIND_VALUES, "taskKind") as ProcessTaskKind);
+  // Lote 8.5B: `customField` solo en `FILL_FIELD` y `linked` solo en `SIGNATURE`/`DELIVERY`, ambos
+  // obligatorios en su tipo; en cualquier otro deben faltar (o ser `null`): si no → contrato roto.
+  const customField =
+    taskKind === "FILL_FIELD"
+      ? parseSelfTaskCustomField(t.customField)
+      : isAbsent(t.customField)
+        ? null
+        : broken("customField");
+  const linked =
+    taskKind === "SIGNATURE" || taskKind === "DELIVERY"
+      ? booleanOf(t.linked, "linked")
+      : isAbsent(t.linked)
+        ? null
+        : broken("linked");
   const slotTypes = arrayOf(t.slotTypes, "slotTypes").map(
     (slot) => oneOf(slot, SLOT_TYPE_VALUES, "slotTypes[]") as ProcessSlotType,
   );
@@ -300,6 +378,9 @@ const parseSelfTask = (raw: unknown): SelfTaskDto => {
       "completionRule",
     ) as ProcessCompletionRule,
     overdue: booleanOf(t.overdue, "overdue"),
+    taskKind,
+    customField,
+    linked,
   };
 };
 
@@ -401,7 +482,7 @@ const peopleRejectionOf = (status: number, code: string | undefined): AppError |
 
 interface ProcessCall<T> {
   readonly step: string;
-  readonly method: "GET" | "POST";
+  readonly method: "GET" | "POST" | "PUT";
   readonly url: string;
   readonly apiKey: string;
   readonly tenantId: string;
@@ -420,8 +501,8 @@ export class PeopleInternalClient implements IPeopleInternalClient {
   /**
    * `internalApiKey`: clave de LECTURA de self-service hacia el proceso fusionado people (todas las
    * lecturas). `writeApiKey`: clave de ESCRITURA (la de la jornada consolidada,
-   * `TIME_INTERNAL_WRITE_KEY_FILE`), SOLO para completar tareas (Lote 8.5A). `http-secrets.ts` exige
-   * que sean distintas.
+   * `TIME_INTERNAL_WRITE_KEY_FILE`), SOLO para completar tareas (Lote 8.5A) y rellenar el campo de
+   * una tarea `FILL_FIELD` (Lote 8.5B). `http-secrets.ts` exige que sean distintas.
    */
   constructor(
     baseUrl: string,
@@ -460,6 +541,30 @@ export class PeopleInternalClient implements IPeopleInternalClient {
       apiKey: this.writeApiKey,
       tenantId,
       body: note === null ? { employeeId } : { employeeId, note },
+      retryTransient: false,
+      parse: (data) => parseCompletedSelfTask(data, taskId),
+    });
+  }
+
+  /**
+   * Lote 8.5B (§ 4.2): `PUT …/self-tasks/:taskId/custom-field` `{ employeeId, value }` con la
+   * clave de ESCRITURA y UN solo intento (escribe la ficha y completa la tarea; reintentar tras un
+   * fallo ambiguo repetiría una escritura). Ni el valor ni el cuerpo llegan nunca al log: el error
+   * solo lleva el paso, el status y el código de people.
+   */
+  async fillSelfTaskCustomField(
+    tenantId: string,
+    employeeId: string,
+    taskId: string,
+    value: SelfTaskCustomFieldValue,
+  ): Promise<CompletedSelfTaskDto> {
+    return this.callProcesses({
+      step: "people:fillSelfTaskCustomField",
+      method: "PUT",
+      url: `${this.baseUrl}${SELF_TASKS_PATH}/${encodeURIComponent(taskId)}/custom-field`,
+      apiKey: this.writeApiKey,
+      tenantId,
+      body: { employeeId, value: Array.isArray(value) ? [...value] : value },
       retryTransient: false,
       parse: (data) => parseCompletedSelfTask(data, taskId),
     });
