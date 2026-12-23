@@ -142,16 +142,18 @@ export const env = cleanEnv(withEmptyAsUnset(process.env), {
     default: "/run/secrets/self_service_payroll_internal_key",
   }),
 
-  // absences: lectura de confianza (per-pair key). Secundaria: su caída degrada, no rompe el perfil.
-  ABSENCES_INTERNAL_URL: str({ default: "http://absences-api:3009" }),
+  // absences y time: lectura de confianza. Desde la Fase 3a los sirve el proceso fusionado `people`, y desde
+  // BJ-303 (DEC-92) con UNA sola clave de lectura (`people_internal_key_self_service`, montada por infra como
+  // `self_service_people_internal_key`): ambas variables apuntan al mismo fichero. Secundarias: su caída
+  // degrada, no rompe el perfil.
+  ABSENCES_INTERNAL_URL: str({ default: "http://people-api:3002" }),
   ABSENCES_INTERNAL_READ_KEY_FILE: str({
-    default: "/run/secrets/self_service_absences_internal_key",
+    default: "/run/secrets/self_service_people_internal_key",
   }),
 
-  // time: lectura de confianza (per-pair key). Secundaria: su caída degrada, no rompe el perfil.
-  TIME_INTERNAL_URL: str({ default: "http://time-api:3008" }),
+  TIME_INTERNAL_URL: str({ default: "http://people-api:3002" }),
   TIME_INTERNAL_READ_KEY_FILE: str({
-    default: "/run/secrets/self_service_time_internal_key",
+    default: "/run/secrets/self_service_people_internal_key",
   }),
   // time: clave de ESCRITURA dedicada (Lote 4.4B1, guardian C12) para la marcación síncrona
   // (`work-sessions/punches`) y la respuesta al aviso de fin de turno (`overrun-answer`). Infra monta
