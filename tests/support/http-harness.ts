@@ -523,7 +523,20 @@ const TEAM_TASKS_PATH = "/api/v1/people/internal/team-tasks";
 const SELF_TASK_COMPLETE_PATH = /^\/api\/v1\/people\/internal\/self-tasks\/([^/]+)\/complete$/;
 const SELF_TASK_FIELD_PATH = /^\/api\/v1\/people\/internal\/self-tasks\/([^/]+)\/custom-field$/;
 
+/**
+ * Cuerpo de texto CRUDO (no JSON) para un doble: `send` lo escribe tal cual con `text/plain` (BJ-326,
+ * guardian B-7: un string normal se serializaría como JSON válido).
+ */
+export class RawTextBody {
+  constructor(readonly text: string) {}
+}
+
 const send = (res: ServerResponse, status: number, body: unknown): void => {
+  if (body instanceof RawTextBody) {
+    res.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+    res.end(body.text);
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
 };

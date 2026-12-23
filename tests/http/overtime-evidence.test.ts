@@ -21,6 +21,7 @@ import {
   okData,
   pagedData,
   peopleError,
+  RawTextBody,
   TEST_DOCUMENTS_UPLOAD_KEY,
   TEST_SERVICE_KEY,
   TEST_TIME_WRITE_KEY,
@@ -222,7 +223,19 @@ test("subida: 413/415 con los errors de documents, 422 → SSVCOM0001, 429 → S
       "SSVCOM0001",
       [{ field: "x-file-name", issue: "inválido" }],
     ],
-    [documentsError(429, "DOCCOM0007"), 429, "SSVCOM0007", []],
+    // BJ-326: solo la cuota del empleado (`field: "evidence"`) o su subida en vuelo (`field: "upload"`).
+    [
+      documentsError(429, "DOCCOM0007", [{ field: "evidence", issue: "máximo 30 evidencias" }]),
+      429,
+      "SSVCOM0007",
+      [],
+    ],
+    [
+      documentsError(429, "DOCCOM0007", [{ field: "upload", issue: "ya hay una subida en curso" }]),
+      429,
+      "SSVCOM0007",
+      [],
+    ],
   ];
   for (const [response, status, code, errors] of cases) {
     h.upstream.documentsApiCalls.length = 0;
@@ -232,6 +245,32 @@ test("subida: 413/415 con los errors de documents, 422 → SSVCOM0001, 429 → S
     assert.equal(res.json().code, code);
     assert.deepEqual(res.json().errors, errors);
     assert.equal(h.upstream.documentsApiCalls.length, 1);
+  }
+});
+
+test("BJ-326: un 429 de documents que NO es la cuota del empleado → 503 SSVSLF0002, UN solo intento", async () => {
+  const cases: { status: number; body: unknown }[] = [
+    // Limitador global o interno `internal:<ip>` de documents: mismo código, sin `errors`.
+    documentsError(429, "DOCCOM0007"),
+    // `field` ajeno a la cuota.
+    documentsError(429, "DOCCOM0007", [{ field: "x-file-name", issue: "x" }]),
+    // `field` de cuota pero con otro código.
+    documentsError(429, "DOCCOM9999", [{ field: "evidence", issue: "x" }]),
+    // `errors` que no es array, entradas no objeto, cuerpo JSON que no es objeto y cuerpo vacío.
+    { status: 429, body: { success: false, code: "DOCCOM0007", errors: { field: "evidence" } } },
+    { status: 429, body: { success: false, code: "DOCCOM0007", errors: ["evidence", null] } },
+    // Cuerpo JSON que es un string, y texto crudo que no es JSON (`safeJson` → null).
+    { status: 429, body: "Too Many Requests" },
+    { status: 429, body: new RawTextBody("<html>429 Too Many Requests</html>") },
+    { status: 429, body: undefined },
+  ];
+  for (const response of cases) {
+    h.upstream.documentsApiCalls.length = 0;
+    h.upstream.documentsApi.evidence = response;
+    const res = await upload(PNG);
+    assert.equal(res.statusCode, 503, JSON.stringify(response.body ?? null).slice(0, 100));
+    assert.equal(res.json().code, "SSVSLF0002");
+    assert.equal(h.upstream.documentsApiCalls.length, 1, "un solo intento (sin reintento)");
   }
 });
 
