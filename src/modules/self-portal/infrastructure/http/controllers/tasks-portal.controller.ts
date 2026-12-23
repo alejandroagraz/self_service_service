@@ -8,7 +8,7 @@
  * (`/employees/me`).
  *
  * Las lecturas llevan `Cache-Control: private, no-store` (nombres del sujeto y del equipo). Nada de
- * este controller registra títulos, descripciones ni la nota.
+ * este controller registra títulos, descripciones, la nota ni el valor del campo (Lote 8.5B).
  */
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { inject, singleton } from "tsyringe";
@@ -22,9 +22,11 @@ import {
 import { validateDto } from "../../../../../shared/infrastructure/http/validate-dto";
 import {
   CompleteMyTaskRequestDto,
+  FillMyTaskCustomFieldRequestDto,
   MyTaskParamsDto,
 } from "../../../application/dtos/self-portal-tasks.dto";
 import { CompleteMyTaskUseCase } from "../../../application/use-cases/complete-my-task.use-case";
+import { FillMyTaskCustomFieldUseCase } from "../../../application/use-cases/fill-my-task-custom-field.use-case";
 import { ListMyTasksUseCase } from "../../../application/use-cases/list-my-tasks.use-case";
 import { ListMyTeamTasksUseCase } from "../../../application/use-cases/list-my-team-tasks.use-case";
 
@@ -50,6 +52,8 @@ export class TasksPortalController {
     @inject(ListMyTasksUseCase) private readonly listMyTasks: ListMyTasksUseCase,
     @inject(CompleteMyTaskUseCase) private readonly completeMyTask: CompleteMyTaskUseCase,
     @inject(ListMyTeamTasksUseCase) private readonly listMyTeamTasks: ListMyTeamTasksUseCase,
+    @inject(FillMyTaskCustomFieldUseCase)
+    private readonly fillMyTaskCustomField: FillMyTaskCustomFieldUseCase,
   ) {}
 
   async myTasks(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
@@ -72,6 +76,21 @@ export class TasksPortalController {
       note,
     });
     return reply.status(200).send(ok(data, "Tarea completada."));
+  }
+
+  /** Lote 8.5B: el valor se valida (sin `null`) y viaja a people; nunca se registra. */
+  async fillCustomField(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
+    const principal = principalOf(request);
+    const { taskId } = validateDto(MyTaskParamsDto, request.params ?? {});
+    rejectQuery(request);
+    const dto = validateDto(FillMyTaskCustomFieldRequestDto, request.body ?? {});
+    const data = await this.fillMyTaskCustomField.execute({
+      tenantId: principal.tenantId,
+      userBearerToken: bearerOf(request),
+      taskId: taskId.toLowerCase(),
+      value: dto.value,
+    });
+    return reply.status(200).send(ok(data, "Campo guardado y tarea completada."));
   }
 
   async myTeamTasks(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {

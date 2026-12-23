@@ -367,10 +367,11 @@ export const ERRORS = define({
 
   // ===== PRC — tareas de procesos del portal (Lote 8.5A; autoridad: people) =====
   // EXCEPCIÓN al formato `SSV…`, como SIG (brief común § 4.3): los rechazos 404/409/422 de people en
-  // `/me/tasks…` y `/me/team-tasks` se propagan con su MISMO código `PPL…` y status. Estos dos son los
-  // previstos por el contrato; cualquier otro código de dominio de people con esos status también se
-  // propaga tal cual con un mensaje genérico del BFF (`people-internal-client.ts`). Nunca llevan el
-  // título, la descripción ni la nota de la tarea.
+  // `/me/tasks…` y `/me/team-tasks` se propagan con su MISMO código `PPL…` y status. Estos son los
+  // previstos por el contrato (8.5A: `PPLPRC0002`/`0008`; 8.5B: `PPLPRC0012`/`0013` y `PPLCFD0007`,
+  // este último de custom-fields); cualquier otro código de dominio de people con esos status
+  // también se propaga tal cual con un mensaje genérico del BFF (`people-internal-client.ts`). Nunca
+  // llevan el título, la descripción, la nota ni el valor del campo de la tarea.
   // La tarea no existe, no está liberada o el empleado no resuelve ningún hueco abierto (o su ficha no
   // tiene usuario): no se distingue (anti-IDOR).
   PROCESS_TASK_NOT_FOUND: {
@@ -384,6 +385,26 @@ export const ERRORS = define({
     code: "PPLPRC0008",
     message: "La tarea ya no admite esta acción en su estado actual.",
     statusCode: 409,
+  },
+  // Lote 8.5B (`PUT /me/tasks/:taskId/custom-field`). El campo de la tarea ya no es apto para el
+  // portal (archivado, o reclasificado a otra visibilidad o a una sensibilidad PII/SENSITIVE). Sin
+  // eco de la clave ni de la etiqueta.
+  PROCESS_TASK_FIELD_NOT_ELIGIBLE: {
+    code: "PPLPRC0012",
+    message: "El campo de esta tarea ya no puede rellenarse desde el portal.",
+    statusCode: 409,
+  },
+  // `value` nulo en people (defensa en profundidad: el BFF ya lo rechaza con 422 `SSVCOM0001`).
+  PROCESS_TASK_FIELD_VALUE_REQUIRED: {
+    code: "PPLPRC0013",
+    message: "Debe indicar un valor para el campo.",
+    statusCode: 422,
+  },
+  // El valor no casa con el tipo, las opciones o el `required` de la definición. Sin eco del valor.
+  PROCESS_TASK_FIELD_VALUE_INVALID: {
+    code: "PPLCFD0007",
+    message: "El valor no es válido para el campo de la tarea.",
+    statusCode: 422,
   },
 
   // ===== CGR — celebration greetings (felicitaciones sociales del portal, por tenant) =====

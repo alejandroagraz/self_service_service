@@ -4,10 +4,13 @@
  *   - `GET /me/tasks` (`self_service:read`): «Mis tareas», tareas liberadas donde el empleado resuelve.
  *   - `POST /me/tasks/:taskId/complete` (`self_service:read`, como las acciones del empleado sobre lo
  *     que le llega —entregas, firmas—): completa una tarea propia con nota opcional.
+ *   - `PUT /me/tasks/:taskId/custom-field` (`self_service:read`, Lote 8.5B): rellena el campo de la
+ *     propia ficha que pide una tarea `FILL_FIELD` y la completa. Limitador de acción por usuario
+ *     (`TASK_FIELD_FILLS_PER_MINUTE`), además del general del portal (MD-11) y del global por IP.
  *   - `GET /me/team-tasks` (`team:read`): «Mi equipo», avance de los procesos de los reportes directos.
  *
  * El empleado lo resuelve el servidor (people, token del usuario); people decide visibilidad y permisos
- * finos y sus rechazos 404/409/422 se propagan con su código `PPL…`. Las tres declaran `schema`
+ * finos y sus rechazos 404/409/422 se propagan con su código `PPL…`. Todas declaran `schema`
  * (DEC-16 = A); el `schema` NO valida: class-validator sigue siendo el validador.
  */
 import type { FastifyInstance } from "fastify";
@@ -17,6 +20,7 @@ import {
   authenticate,
   requirePermission,
 } from "../../../../../shared/infrastructure/http/middlewares/authentication.middleware";
+import { userRateLimit } from "../../../../../shared/infrastructure/http/middlewares/rate-limit/user-rate-limit";
 import {
   AUTHENTICATED_ROUTE_ERRORS,
   routeSchema,
@@ -24,6 +28,7 @@ import {
 import {
   CompletedMyTaskDto,
   CompleteMyTaskRequestDto,
+  FillMyTaskCustomFieldRequestDto,
   MyTaskParamsDto,
   MyTasksViewDto,
   MyTeamTasksViewDto,
@@ -36,8 +41,17 @@ const TAG = "Portal del colaborador";
 
 const BODY_ERRORS = ["MALFORMED_REQUEST", "UNSUPPORTED_MEDIA_TYPE", "PAYLOAD_TOO_LARGE"] as const;
 
+/** Lote 8.5B (§ 4.3): rellenados de campo de tarea por usuario y minuto. */
+export const TASK_FIELD_FILLS_PER_MINUTE = 30;
+const ONE_MINUTE_MS = 60_000;
+
 export const registerTasksPortalRoutes = (app: FastifyInstance): void => {
   const controller = container.resolve(TasksPortalController);
+  const fieldFillLimiter = userRateLimit(app, {
+    name: "task-field-fill",
+    max: TASK_FIELD_FILLS_PER_MINUTE,
+    timeWindowMs: ONE_MINUTE_MS,
+  });
 
   app.get(
     "/me/tasks",
@@ -89,6 +103,37 @@ export const registerTasksPortalRoutes = (app: FastifyInstance): void => {
       }),
     },
     (request, reply) => controller.complete(request, reply),
+  );
+
+  app.put(
+    "/me/tasks/:taskId/custom-field",
+    {
+      preHandler: [authenticate, requirePermission(READ_PERMISSION), fieldFillLimiter],
+      schema: routeSchema({
+        operationId: "fillMyProcessTaskCustomField",
+        summary:
+          "Rellena el campo personalizado de la propia ficha que pide una tarea FILL_FIELD y la completa.",
+        description:
+          "Lote 8.5B. Cuerpo { value } (texto, número, booleano o lista de valores de opción según el type del customField de la tarea en GET /me/tasks). value null o ausente, un employeeId en el cuerpo, cualquier campo no declarado o un parámetro de query → 422 SSVCOM0001 sin llamar a people; los mensajes no repiten el valor. people revalida bajo bloqueo que la tarea es FILL_FIELD, está abierta y liberada y que el empleado es su sujeto: si no (o no existe) → 404 PPLPRC0002 sin distinguir; definición archivada o ya no apta para el portal → 409 PPLPRC0012; valor que no casa con el tipo, las opciones o required → 422 PPLCFD0007. Otros rechazos 404/409/422 de dominio de people se propagan con su mismo código y status. Escribe el valor y completa la tarea en la misma transacción. Límite propio de 30 por usuario y minuto (429 SSVCOM0007), además del general del portal. UN solo envío a people, sin reintento: timeout o caída → 503 SSVSLF0002. El valor nunca se registra.",
+        tags: [TAG],
+        permission: READ_PERMISSION,
+        params: MyTaskParamsDto,
+        body: FillMyTaskCustomFieldRequestDto,
+        response: { description: "Resultado de la acción.", data: CompletedMyTaskDto },
+        errors: [
+          ...AUTHENTICATED_ROUTE_ERRORS,
+          ...BODY_ERRORS,
+          "VALIDATION_FAILED",
+          "SELF_PROFILE_NOT_LINKED",
+          "PROCESS_TASK_NOT_FOUND",
+          "PROCESS_TASK_FIELD_NOT_ELIGIBLE",
+          "PROCESS_TASK_FIELD_VALUE_REQUIRED",
+          "PROCESS_TASK_FIELD_VALUE_INVALID",
+          "SELF_UPSTREAM_UNAVAILABLE",
+        ],
+      }),
+    },
+    (request, reply) => controller.fillCustomField(request, reply),
   );
 
   app.get(

@@ -12,6 +12,10 @@
  *     sin reintento.
  *   - Upstream caído (5xx, con reintento acotado), 401/403 del guard (error de despliegue) y timeout →
  *     503 `SSVSLF0002`.
+ *
+ * Lote 8.5B: `fillSelfTaskCustomField` (`PUT …/self-tasks/:taskId/custom-field`) con la clave de
+ * ESCRITURA y UN solo intento (ni 429, ni 500, ni 502/503/504, ni timeout se reintentan), y el parser
+ * estricto de `taskKind`/`customField`/`linked` en `getSelfTasks`.
  */
 import "../support/test-env";
 
@@ -35,6 +39,8 @@ interface Received {
   readonly method: string;
   readonly url: string;
   readonly headers: IncomingMessage["headers"];
+  /** Cuerpo crudo de la petición (`""` sin cuerpo). */
+  readonly body: string;
 }
 
 interface Scripted {
@@ -50,12 +56,14 @@ let script: (request: Received) => Scripted = () => ({ status: 503, body: null }
 
 before(async () => {
   server = createServer((req, res) => {
-    req.resume();
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
       const request: Received = {
         method: req.method ?? "GET",
         url: req.url ?? "/",
         headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
       };
       received.push(request);
       const answer = script(request);
@@ -329,5 +337,158 @@ test("procesos: 409 PPLPRC0008 de people → mismo código y status, sin reinten
       error.statusCode === 409 &&
       error.message !== "texto de people",
   );
+  assert.equal(received.length, 1);
+});
+
+// ───────────────────────────── Lote 8.5B ─────────────────────────────
+
+const FILL_PATH = `/api/v1/people/internal/self-tasks/${TASK}/custom-field`;
+
+test("8.5B fill: PUT con la clave de ESCRITURA, cuerpo { employeeId, value } y sin token", async () => {
+  script = () => ({ status: 200, body: COMPLETED });
+  for (const value of ["texto", 7, false, ["a", "b"]] as const) {
+    received = [];
+    assert.deepEqual(await client().fillSelfTaskCustomField(TENANT, EMPLOYEE, TASK, value), {
+      taskId: TASK,
+      status: "COMPLETED",
+      instanceStatus: "ACTIVE",
+    });
+    assert.equal(received.length, 1);
+    const request = received[0];
+    assert.equal(request?.method, "PUT");
+    assert.equal(request?.url, FILL_PATH);
+    assert.equal(request?.headers["x-internal-api-key"], WRITE_KEY);
+    assert.equal(request?.headers["x-service-name"], "self-service");
+    assert.equal(request?.headers["x-tenant-id"], TENANT);
+    assert.equal(request?.headers["content-type"], "application/json");
+    assert.equal(request?.headers.authorization, undefined);
+    assert.deepEqual(JSON.parse(request?.body ?? "null"), { employeeId: EMPLOYEE, value });
+  }
+});
+
+for (const status of [429, 500, 502, 503, 504]) {
+  test(`8.5B fill: ${String(status)} de people → 503 con UN solo intento`, async () => {
+    script = () => ({ status, body: { success: false, code: "PPLCOM0004", data: null } });
+    await rejectsUnavailable(client().fillSelfTaskCustomField(TENANT, EMPLOYEE, TASK, "x"));
+    assert.equal(received.length, 1);
+  });
+}
+
+test("8.5B fill: timeout → 503 con UN solo intento", async () => {
+  script = () => ({ status: 200, body: COMPLETED, delayMs: 400 });
+  await rejectsUnavailable(client(100).fillSelfTaskCustomField(TENANT, EMPLOYEE, TASK, "x"));
+  assert.equal(received.length, 1);
+});
+
+test("8.5B fill: 409 PPLPRC0012 y 422 PPLCFD0007 → mismo código y status, mensaje del BFF", async () => {
+  for (const [status, code] of [
+    [409, "PPLPRC0012"],
+    [422, "PPLCFD0007"],
+    [422, "PPLPRC0013"],
+    [404, "PPLPRC0002"],
+  ] as const) {
+    received = [];
+    script = () => ({
+      status,
+      body: { success: false, code, message: "texto de people con valor-secreto", data: null },
+    });
+    await assert.rejects(
+      client().fillSelfTaskCustomField(TENANT, EMPLOYEE, TASK, "valor-secreto"),
+      (error: unknown) =>
+        error instanceof AppError &&
+        error.code === code &&
+        error.statusCode === status &&
+        !error.message.includes("valor-secreto"),
+    );
+    assert.equal(received.length, 1);
+  }
+});
+
+const MANUAL_TASK = {
+  taskId: TASK,
+  title: "t",
+  description: null,
+  dueOn: "2026-12-28",
+  status: "OPEN",
+  slotTypes: ["SUBJECT"],
+  completionRule: "ANY",
+  overdue: false,
+  taskKind: "MANUAL",
+};
+
+const selfTasksWith = (task: unknown): Scripted => ({
+  status: 200,
+  body: {
+    success: true,
+    data: {
+      instances: [
+        {
+          instanceId: randomUUID(),
+          kind: "ONBOARDING",
+          subject: { employeeId: EMPLOYEE, firstName: "A", lastName: "B", departmentName: null },
+          tasks: [task],
+        },
+      ],
+    },
+  },
+});
+
+test("8.5B self-tasks: MANUAL → customField y linked a null; FILL_FIELD con su campo", async () => {
+  script = () => selfTasksWith(MANUAL_TASK);
+  const [manual] = await client().getSelfTasks(TENANT, EMPLOYEE);
+  assert.equal(manual?.tasks[0]?.taskKind, "MANUAL");
+  assert.equal(manual?.tasks[0]?.customField, null);
+  assert.equal(manual?.tasks[0]?.linked, null);
+
+  const definitionId = randomUUID();
+  script = () =>
+    selfTasksWith({
+      ...MANUAL_TASK,
+      taskKind: "FILL_FIELD",
+      customField: {
+        definitionId: definitionId.toUpperCase(),
+        key: "k",
+        label: "L",
+        type: "MULTI_SELECT",
+        required: false,
+        options: [{ value: "a", label: "A" }],
+      },
+    });
+  const [field] = await client().getSelfTasks(TENANT, EMPLOYEE);
+  assert.deepEqual(field?.tasks[0]?.customField, {
+    definitionId,
+    key: "k",
+    label: "L",
+    type: "MULTI_SELECT",
+    required: false,
+    options: [{ value: "a", label: "A" }],
+  });
+  assert.equal(field?.tasks[0]?.linked, null);
+});
+
+test("8.5B self-tasks: contrato roto en los campos nuevos → 503 sin reintento", async () => {
+  for (const task of [
+    { ...MANUAL_TASK, taskKind: null },
+    { ...MANUAL_TASK, taskKind: "UPLOAD" },
+    { ...MANUAL_TASK, taskKind: "SIGNATURE" },
+    { ...MANUAL_TASK, taskKind: "FILL_FIELD" },
+    { ...MANUAL_TASK, linked: true },
+    { ...MANUAL_TASK, status: "LINK_FAILED", taskKind: "DELIVERY", linked: true },
+  ]) {
+    received = [];
+    script = () => selfTasksWith(task);
+    await rejectsUnavailable(client().getSelfTasks(TENANT, EMPLOYEE));
+    assert.equal(received.length, 1, JSON.stringify(task));
+  }
+});
+
+test("8.5B self-tasks (B-5): taskKind ausente → MANUAL, sin customField ni linked", async () => {
+  const { taskKind: _legacyKind, ...legacyTask } = MANUAL_TASK;
+  void _legacyKind;
+  script = () => selfTasksWith(legacyTask);
+  const [legacy] = await client().getSelfTasks(TENANT, EMPLOYEE);
+  assert.equal(legacy?.tasks[0]?.taskKind, "MANUAL");
+  assert.equal(legacy?.tasks[0]?.customField, null);
+  assert.equal(legacy?.tasks[0]?.linked, null);
   assert.equal(received.length, 1);
 });

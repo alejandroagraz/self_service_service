@@ -49,6 +49,7 @@ ruta `/internal/*` ni registra preHandler de "servicio de confianza" entrante.
 | GET | `/api/v1/self-service/me/custom-fields` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-custom-fields`, clave de lectura del canal people, sin secreto nuevo; solo `visibility = SELF`, Lote 8.1) |
 | GET | `/api/v1/self-service/me/tasks` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-tasks?employeeId=`, clave de LECTURA; Lote 8.5A) |
 | POST | `/api/v1/self-service/me/tasks/:taskId/complete` | `self_service:read` | people (`/employees/me`) + people interno (`internal/self-tasks/:taskId/complete`, clave de ESCRITURA; Lote 8.5A) |
+| PUT | `/api/v1/self-service/me/tasks/:taskId/custom-field` | `self_service:read` | people (`/employees/me`) + people interno (`PUT internal/self-tasks/:taskId/custom-field`, clave de ESCRITURA, un solo intento; limitador 30/min por usuario; Lote 8.5B) |
 | GET | `/api/v1/self-service/me/team-tasks` | `team:read` | people (`/employees/me`) + people interno (`internal/team-tasks?managerEmployeeId=`, clave de LECTURA; Lote 8.5A) |
 
 Ruta de red interna (sin autenticación, como `/metrics`; **Traefik debe excluirla** porque cuelga del
@@ -72,7 +73,7 @@ people** (único dueño del vínculo `userId↔empleado`) antes de consultar a l
    secreto `people_internal_write_key_self_service`); el GET (`current`), la de lectura de time. Las
    dos claves deben ser distintas (fail-fast).
 
-Las nueve claves (sin claves nuevas en los Lotes 8.4A ni 8.5A) (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
+Las nueve claves (sin claves nuevas en los Lotes 8.4A, 8.5A ni 8.5B) (interna de identity + 4 per-pair de lectura + las de escritura hacia time y documents + las dos de talent) se leen de Docker secrets al construir
 el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se escriben en logs.
 
 ## Saldo de vacaciones no autoritativo en v1.0 (MD-10, DEC-81)
@@ -248,6 +249,36 @@ el servidor HTTP (`http-secrets.ts`), 43 chars base64url, fail-fast. Nunca se es
   `PPLCOM…`, 5xx, red, timeout o contrato roto → 503 `SSVSLF0002`.
 - Nunca se registran título, descripción, nota ni nombres (`tests/http/my-tasks.test.ts`); el log de
   fallo lleva paso, status y el NOMBRE del campo roto o el código de people.
+
+### Tareas tipadas (Lote 8.5B, brief común § 4.2 y § 4.3)
+
+- `GET /me/tasks`: cada tarea lleva `taskKind` (`MANUAL | SIGNATURE | DELIVERY | FILL_FIELD`) y SIEMPRE
+  `customField` y `linked` (a `null` si no aplican). Parser ESTRICTO (`parseSelfTask`): `taskKind`
+  del enum; AUSENTE se trata como `MANUAL` (guardian B-5: compatibilidad con un people anterior a 8.5B
+  durante el despliegue; presente fuera del enum, incluido `null`, → 503); `customField` obligatorio en `FILL_FIELD` (`definitionId` UUID, `key` no
+  vacía, `label`, `type` del enum de 8.1, `required` booleano, `options` `[{value, label}]` ≤ 100,
+  ≥ 1 en `SELECT`/`MULTI_SELECT` y vacía en el resto; `null` de people se normaliza a `[]`) y ausente
+  o `null` en los demás tipos; `linked` booleano obligatorio en `SIGNATURE`/`DELIVERY` y ausente o
+  `null` en los demás. Cualquier desviación → 503 `SSVSLF0002`. `status` sigue cerrado a
+  `OPEN | COMPLETED | CANCELLED`: `LINK_FAILED` es un subestado de people y NUNCA llega como estado.
+- `PUT /me/tasks/:taskId/custom-field` `{ value }` (`self_service:read`): `employeeId` de
+  `/employees/me`; cliente `fillSelfTaskCustomField` → `PUT internal/self-tasks/:taskId/custom-field`
+  `{ employeeId, value }` con la clave de ESCRITURA (`writeApiKey`) y UN solo intento (ni 429/500 ni
+  502/503/504 ni timeout se reintentan → 503 `SSVSLF0002`). `value`: texto (≤ 2000, bien formado, sin
+  controles salvo saltos de línea), número finito, booleano o lista ≤ 50 de valores de opción no
+  vacíos ≤ 64; son las ENVOLVENTES de people: el tipo concreto, las opciones y `required` los decide
+  people. **`null` o ausente → 422 `SSVCOM0001` en el BFF sin llamar a people** (no se gasta una
+  escritura ni cupo del cubo `svc:self-service` en un cuerpo que se sabe inválido; `PPLPRC0013` de
+  people queda como defensa en profundidad y, si llegara, se propaga). Errores propagados con su
+  código y mensaje del BFF: 404 `PPLPRC0002`, 409 `PPLPRC0012`, 422 `PPLPRC0013`, 422 `PPLCFD0007`
+  (y cualquier otro código de dominio 404/409/422 con mensaje genérico).
+- Limitadores de la ruta: el de acción `task-field-fill` (30/min por usuario,
+  `TASK_FIELD_FILLS_PER_MINUTE`, molde de `signatures-portal.routes.ts`; cuenta también los 422) +
+  el general del portal de MD-11 (`portal-user-rate-limit.ts`, por `onRoute`) + el global por IP.
+- El valor del campo NUNCA se registra ni se repite en errores (mensajes de validación fijos;
+  `tests/http/my-tasks.test.ts` y `tests/unit/people-internal-client.test.ts` lo vigilan).
+- `POST /me/tasks/:taskId/complete` no cambia (BJ-318 sigue abierta): people responde 404
+  `PPLPRC0002` a cualquier tarea no `MANUAL` y el BFF lo propaga.
 
 ## Encuestas eNPS anónimas (GAP-048, Lote 4.6B, contrato `lote-4.6-paso0-contratos.md` B5/B8)
 
